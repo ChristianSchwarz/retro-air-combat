@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Planetary Terrain Editor</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="toolbar">
+        <h1>Planetary Terrain Editor</h1>
+        <div class="toolbar-actions">
+          <button id="load-cache">Reload Earth Baseline</button>
+        </div>
+      </header>
+      <main class="viewport-container">
+        <div id="viewport"></div>
+        <aside id="sidebar"></aside>
+      </main>
+      <footer id="status-bar">Pick a saved region or preset, then Load or Import.</footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

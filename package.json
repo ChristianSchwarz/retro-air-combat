@@ -1,0 +1,18 @@
+{
+  "name": "retro-air-combat",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm --parallel --filter @retro/web --filter @retro/server dev",
+    "build": "pnpm -r build",
+    "pipeline": "pnpm --filter @retro/pipeline start",
+    "earth-baseline": "pnpm --filter @retro/pipeline start baseline --out ../../data/earth && node scripts/copy-earth-baseline.js",
+    "demo-alps": "pnpm pipeline import-region --min-lat 45.8 --max-lat 47.8 --min-lon 6.8 --max-lon 8.8 --out ../../data/regions/alps --region-id alps --name Alps && node scripts/copy-region.js alps",
+    "demo-grand-canyon": "pnpm pipeline import-region --min-lat 35.8 --max-lat 36.8 --min-lon -112.5 --max-lon -111.5 --out ../../data/regions/grand-canyon --region-id grand-canyon --name \"Grand Canyon\" && node scripts/copy-region.js grand-canyon",
+    "demo-cache": "pnpm --filter @retro/pipeline start demo --out ../../cache --max-lod 4 && node scripts/link-cache.js",
+    "test": "pnpm -r test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

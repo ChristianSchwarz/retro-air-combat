@@ -1,0 +1,370 @@
+import {
+  CacheManifest,
+  CubeFace,
+  DecodedChunk,
+  PATCH_SIZE,
+  RegionBounds,
+  TileKey,
+  childTileKey,
+  decodeChunk,
+  faceUvToWorld,
+  geometricErrorForLod,
+  isChunkFlat,
+  isUnderFlatAncestor,
+  sampleGridUv,
+  tileBounds,
+  tileIntersectsRegion,
+  tileKeyString,
+  tilePath,
+} from '@retro/shared';
+import * as THREE from 'three';
+
+/** Scene units are km; scale pixel threshold so LOD reacts when orbiting a planet. */
+const SCREEN_PIXEL_SCALE = 240;
+
+export interface LodConfig {
+  sseThreshold: number;
+  maxLoadedTiles: number;
+  planetRadius: number;
+  skirtDepth: number;
+  cacheBaseUrl: string;
+  fallbackCacheBaseUrl?: string;
+  regionBounds?: RegionBounds;
+  /** Merge flat tiles into coarser LOD instead of splitting. */
+  flatCompression: boolean;
+  /** Max height range (m) to treat a loaded tile as flat. */
+  flatThresholdM: number;
+}
+
+export interface QuadtreeNode {
+  key: TileKey;
+  bounds: THREE.Sphere;
+  center: THREE.Vector3;
+  geometricError: number;
+  children: QuadtreeNode[] | null;
+  loaded: boolean;
+  meshSlot: number | null;
+}
+
+export class QuadtreeManager {
+  readonly roots: QuadtreeNode[];
+  readonly config: LodConfig;
+  readonly manifest: CacheManifest;
+  readonly desiredLeaves = new Set<string>();
+  readonly loadedChunks = new Map<string, DecodedChunk>();
+  readonly loading = new Map<string, AbortController>();
+  readonly pendingQueue: TileKey[] = [];
+  readonly flatTiles = new Set<string>();
+
+  onTileLoaded?: (displayKey: TileKey, chunk: DecodedChunk, sourceKey: TileKey) => void;
+  onTileEvicted?: (key: TileKey) => void;
+
+  constructor(manifest: CacheManifest, config: Partial<LodConfig> = {}) {
+    this.manifest = manifest;
+    this.config = {
+      sseThreshold: config.sseThreshold ?? 4.0,
+      maxLoadedTiles: config.maxLoadedTiles ?? 512,
+      planetRadius: config.planetRadius ?? manifest.planetRadius,
+      skirtDepth: config.skirtDepth ?? 500,
+      cacheBaseUrl: config.cacheBaseUrl ?? '/cache',
+      fallbackCacheBaseUrl: config.fallbackCacheBaseUrl,
+      regionBounds: config.regionBounds ?? manifest.bounds,
+      flatCompression: config.flatCompression ?? true,
+      flatThresholdM: config.flatThresholdM ?? 35,
+    };
+
+    this.roots =
+      manifest.coverage === 'regional' && this.config.regionBounds
+        ? this.buildRegionalRoots(manifest.faces, this.config.regionBounds, manifest.maxLod)
+        : manifest.faces.map((face) => this.createNode({ face, lod: 0, x: 0, y: 0 }));
+  }
+
+  /** Start regional traversal near the import bbox instead of the full cube face. */
+  private buildRegionalRoots(
+    faces: CubeFace[],
+    bounds: RegionBounds,
+    maxLod: number,
+  ): QuadtreeNode[] {
+    const roots: QuadtreeNode[] = [];
+
+    for (const face of faces) {
+      let startLod = maxLod;
+      for (let lod = 0; lod <= maxLod; lod++) {
+        const n = 1 << lod;
+        let count = 0;
+        for (let x = 0; x < n; x++) {
+          for (let y = 0; y < n; y++) {
+            if (tileIntersectsRegion({ face, lod, x, y }, bounds)) count++;
+          }
+        }
+        if (count > 0 && count <= 16) {
+          startLod = lod;
+          break;
+        }
+      }
+
+      const n = 1 << startLod;
+      for (let x = 0; x < n; x++) {
+        for (let y = 0; y < n; y++) {
+          const key: TileKey = { face, lod: startLod, x, y };
+          if (tileIntersectsRegion(key, bounds)) {
+            roots.push(this.createNode(key));
+          }
+        }
+      }
+    }
+
+    return roots;
+  }
+
+  update(camera: THREE.Camera, viewportHeight: number): void {
+    this.desiredLeaves.clear();
+
+    const frustum = new THREE.Frustum();
+    const projView = new THREE.Matrix4().multiplyMatrices(
+      camera.projectionMatrix,
+      camera.matrixWorldInverse,
+    );
+    frustum.setFromProjectionMatrix(projView);
+
+    for (const root of this.roots) {
+      this.traverse(root, camera, viewportHeight, frustum);
+    }
+
+    this.syncLoading();
+    this.evictStale();
+  }
+
+  /** Screen-space-error LOD stats for the current frame. */
+  getLodStats(): { count: number; minLod: number; maxLod: number; flatMerged: number } {
+    let minLod = Infinity;
+    let maxLod = -Infinity;
+    for (const id of this.desiredLeaves) {
+      const lod = parseTileKey(id).lod;
+      minLod = Math.min(minLod, lod);
+      maxLod = Math.max(maxLod, lod);
+    }
+    if (this.desiredLeaves.size === 0) {
+      return { count: 0, minLod: 0, maxLod: 0, flatMerged: this.flatTiles.size };
+    }
+    return { count: this.desiredLeaves.size, minLod, maxLod, flatMerged: this.flatTiles.size };
+  }
+
+  getVisibleLeaves(): QuadtreeNode[] {
+    const leaves: QuadtreeNode[] = [];
+    for (const root of this.roots) {
+      this.collectLeaves(root, leaves);
+    }
+    return leaves;
+  }
+
+  private createNode(key: TileKey): QuadtreeNode {
+    const bounds = tileBounds(key);
+    const u = (bounds.uMin + bounds.uMax) * 0.5;
+    const v = (bounds.vMin + bounds.vMax) * 0.5;
+    const centerWorld = faceUvToWorld(key.face, u, v, 0, this.config.planetRadius);
+    const center = new THREE.Vector3(centerWorld.x, centerWorld.y, centerWorld.z);
+    const angularHalf = (Math.PI * 0.5) / (1 << key.lod);
+    const radius = this.config.planetRadius * Math.sin(angularHalf) * 0.95;
+
+    return {
+      key,
+      bounds: new THREE.Sphere(center, radius),
+      center,
+      geometricError: geometricErrorForLod(key.lod, this.config.planetRadius),
+      children: null,
+      loaded: false,
+      meshSlot: null,
+    };
+  }
+
+  private traverse(
+    node: QuadtreeNode,
+    camera: THREE.Camera,
+    viewportHeight: number,
+    frustum: THREE.Frustum,
+  ): void {
+    if (!frustum.intersectsSphere(node.bounds)) return;
+    if (this.horizonCull(node, camera)) return;
+
+    if (
+      this.manifest.coverage === 'regional' &&
+      this.config.regionBounds &&
+      !tileIntersectsRegion(node.key, this.config.regionBounds) &&
+      node.key.lod > 0
+    ) {
+      return;
+    }
+
+    const distance = Math.max(camera.position.distanceTo(node.center), 0.5);
+    const fovRad = (camera as THREE.PerspectiveCamera).fov * (Math.PI / 180);
+    const pixelsPerKm = viewportHeight / (2 * Math.tan(fovRad / 2));
+    const tileWidthKm = (Math.PI * 0.5 * this.config.planetRadius) / (1 << node.key.lod);
+    const screenSizePx = (tileWidthKm / distance) * pixelsPerKm;
+    const splitThresholdPx = this.config.sseThreshold * SCREEN_PIXEL_SCALE;
+
+    const canSplit = node.key.lod < this.manifest.maxLod;
+
+    if (canSplit && screenSizePx > splitThresholdPx) {
+      if (this.config.flatCompression && this.shouldStayAtLod(node.key)) {
+        this.desiredLeaves.add(tileKeyString(node.key));
+        return;
+      }
+
+      if (!node.children) {
+        node.children = [
+          this.createNode(childTileKey(node.key, 0, 0)),
+          this.createNode(childTileKey(node.key, 1, 0)),
+          this.createNode(childTileKey(node.key, 0, 1)),
+          this.createNode(childTileKey(node.key, 1, 1)),
+        ];
+      }
+      for (const child of node.children) {
+        this.traverse(child, camera, viewportHeight, frustum);
+      }
+    } else {
+      this.desiredLeaves.add(tileKeyString(node.key));
+    }
+  }
+
+  /** True when we know this tile should not split further (flat or under a flat ancestor). */
+  private shouldStayAtLod(key: TileKey): boolean {
+    if (isUnderFlatAncestor(key, this.flatTiles)) return true;
+
+    const id = tileKeyString(key);
+    if (this.flatTiles.has(id)) return true;
+
+    const chunk = this.loadedChunks.get(id);
+    if (!chunk) return false;
+
+    if (isChunkFlat(chunk, this.config.flatThresholdM)) {
+      this.flatTiles.add(id);
+      return true;
+    }
+    return false;
+  }
+
+  private horizonCull(node: QuadtreeNode, camera: THREE.Camera): boolean {
+    const planetCenter = new THREE.Vector3(0, 0, 0);
+    const toCamera = camera.position.clone().sub(planetCenter).normalize();
+    const toNode = node.center.clone().sub(planetCenter).normalize();
+    return toCamera.dot(toNode) < -0.05;
+  }
+
+  private collectLeaves(node: QuadtreeNode, out: QuadtreeNode[]): void {
+    const id = tileKeyString(node.key);
+    if (this.desiredLeaves.has(id)) {
+      out.push(node);
+      return;
+    }
+    if (node.children) {
+      for (const child of node.children) {
+        this.collectLeaves(child, out);
+      }
+    }
+  }
+
+  private syncLoading(): void {
+    for (const id of this.desiredLeaves) {
+      if (this.loadedChunks.has(id) || this.loading.has(id)) continue;
+      const key = parseTileKey(id);
+      this.pendingQueue.push(key);
+    }
+
+    while (
+      this.pendingQueue.length > 0 &&
+      this.loadedChunks.size + this.loading.size < this.config.maxLoadedTiles
+    ) {
+      const key = this.pendingQueue.shift()!;
+      const id = tileKeyString(key);
+      if (this.loadedChunks.has(id) || this.loading.has(id)) continue;
+      if (!this.desiredLeaves.has(id)) continue;
+      this.fetchTile(key);
+    }
+  }
+
+  private async fetchTile(key: TileKey): Promise<void> {
+    const requestedId = tileKeyString(key);
+    const controller = new AbortController();
+    this.loading.set(requestedId, controller);
+
+    try {
+      let resolvedKey = key;
+      let buffer: ArrayBuffer | null = null;
+
+      while (resolvedKey.lod >= 0) {
+        for (const base of [this.config.cacheBaseUrl, this.config.fallbackCacheBaseUrl]) {
+          if (!base) continue;
+          const url = `${base}/${tilePath('', resolvedKey).replace(/^\//, '')}`;
+          const response = await fetch(url, { signal: controller.signal });
+          if (response.ok) {
+            buffer = await response.arrayBuffer();
+            break;
+          }
+        }
+        if (buffer) break;
+        if (resolvedKey.lod === 0) break;
+        resolvedKey = parentTileKey(resolvedKey);
+      }
+
+      if (!buffer) throw new Error('Tile not found');
+
+      const chunk = decodeChunk(buffer);
+      const loadedId = tileKeyString(resolvedKey);
+      if (!this.desiredLeaves.has(requestedId)) return;
+
+      this.loadedChunks.set(loadedId, chunk);
+      if (loadedId !== requestedId) {
+        this.loadedChunks.set(requestedId, chunk);
+      }
+      if (isChunkFlat(chunk, this.config.flatThresholdM)) {
+        this.flatTiles.add(loadedId);
+      }
+      this.onTileLoaded?.(parseTileKey(requestedId), chunk, resolvedKey);
+    } catch (err) {
+      if ((err as Error).name !== 'AbortError') {
+        console.warn(`Failed to load tile ${requestedId}:`, err);
+      }
+    } finally {
+      this.loading.delete(requestedId);
+    }
+  }
+
+  private evictStale(): void {
+    for (const id of [...this.loadedChunks.keys()]) {
+      if (!this.desiredLeaves.has(id)) {
+        this.loadedChunks.delete(id);
+        this.onTileEvicted?.(parseTileKey(id));
+      }
+    }
+  }
+
+  getChunk(key: TileKey): DecodedChunk | undefined {
+    return this.loadedChunks.get(tileKeyString(key));
+  }
+
+  /** Source tile key when display key was resolved via parent fallback. */
+  getSourceKey(key: TileKey): TileKey {
+    const id = tileKeyString(key);
+    const chunk = this.loadedChunks.get(id);
+    if (!chunk) return key;
+    const sourceId = tileKeyString(chunk.key);
+    return sourceId === id ? key : chunk.key;
+  }
+}
+
+function parseTileKey(id: string): TileKey {
+  const [face, lod, x, y] = id.split('/').map(Number);
+  return { face: face as CubeFace, lod, x, y };
+}
+
+function parentTileKey(key: TileKey): TileKey {
+  return {
+    face: key.face,
+    lod: key.lod - 1,
+    x: Math.floor(key.x / 2),
+    y: Math.floor(key.y / 2),
+  };
+}
+
+export { tileKeyString, tileBounds, sampleGridUv, faceUvToWorld, PATCH_SIZE };

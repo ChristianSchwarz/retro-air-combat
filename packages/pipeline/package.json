@@ -1,0 +1,35 @@
+{
+  "name": "@retro/pipeline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/commands.js",
+  "types": "./dist/commands.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/commands.d.ts",
+      "import": "./dist/commands.js"
+    }
+  },
+  "bin": {
+    "retro-pipeline": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "start": "tsx src/cli.ts",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@retro/shared": "workspace:*",
+    "commander": "^13.1.0",
+    "gdal-async": "^3.10.2",
+    "osm-pbf-parser": "^2.3.0",
+    "proj4": "^2.15.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

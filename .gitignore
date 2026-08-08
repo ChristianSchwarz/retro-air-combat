@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.cache/
+*.log
+.DS_Store
+*.tsbuildinfo
+data/
+.env
+cache/
+apps/web/public/cache/
+apps/server/data/
