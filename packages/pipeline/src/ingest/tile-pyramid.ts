@@ -31,7 +31,7 @@ export interface PyramidOptions {
   regionBounds?: RegionBounds;
   /** Skip finer tiles under flat subtrees (quad-tree compression). */
   flatCompression?: boolean;
-  /** Max height range (m) to treat a tile as flat. */
+  /** Max planar deviation (m) to treat a tile as flat. */
   flatThresholdM?: number;
 }
 

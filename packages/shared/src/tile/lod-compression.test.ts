@@ -7,31 +7,48 @@ import {
   computeRoughness,
   decodeChunk,
   encodeChunk,
+  tileKeyString,
 } from '../index.js';
 import {
   DEFAULT_FLAT_THRESHOLD_M,
   ancestorTileKey,
+  computePlanarDeviation,
+  enforceRestrictedQuadtree,
   isChunkFlat,
-  isFlatHeightRange,
   isFlatHeights,
+  isFlatHeightRange,
   isUnderFlatAncestor,
+  needsRestrictedSplit,
 } from './lod-compression.js';
 
 describe('lod compression', () => {
-  it('detects flat height ranges', () => {
-    expect(isFlatHeightRange(100, 120, 25)).toBe(true);
-    expect(isFlatHeightRange(100, 130, 25)).toBe(false);
-    expect(isFlatHeightRange(100, 100, DEFAULT_FLAT_THRESHOLD_M)).toBe(true);
-  });
-
-  it('detects flat height arrays', () => {
+  it('detects zero planar deviation on constant heights', () => {
     const flat = new Float32Array(16);
     flat.fill(42);
+    expect(computePlanarDeviation(flat, 4)).toBeLessThan(0.001);
     expect(isFlatHeights(flat, 5)).toBe(true);
+  });
 
+  it('detects zero planar deviation on a sloped plane (large height range)', () => {
+    const heights = new Float32Array(16);
+    for (let iy = 0; iy < 4; iy++) {
+      for (let ix = 0; ix < 4; ix++) {
+        heights[iy * 4 + ix] = 100 + 2 * ix + 3 * iy;
+      }
+    }
+    expect(computePlanarDeviation(heights, 4)).toBeLessThan(0.001);
+    expect(isFlatHeights(heights, DEFAULT_FLAT_THRESHOLD_M)).toBe(true);
+    expect(isFlatHeightRange(100, 109, 5)).toBe(false);
+  });
+
+  it('rejects rough non-planar terrain', () => {
     const rough = new Float32Array(16);
-    for (let i = 0; i < rough.length; i++) rough[i] = i * 10;
-    expect(isFlatHeights(rough, 50)).toBe(false);
+    for (let iy = 0; iy < 4; iy++) {
+      for (let ix = 0; ix < 4; ix++) {
+        rough[iy * 4 + ix] = Math.sin(ix * 1.7) * Math.cos(iy * 2.1) * 80;
+      }
+    }
+    expect(isFlatHeights(rough, 5)).toBe(false);
   });
 
   it('resolves ancestor tile keys', () => {
@@ -61,5 +78,27 @@ describe('lod compression', () => {
     const decoded = decodeChunk(encoded);
     expect(decoded.header.flags & CHUNK_FLAG_IS_FLAT).toBe(CHUNK_FLAG_IS_FLAT);
     expect(isChunkFlat(decoded)).toBe(true);
+  });
+
+  it('flags restricted split when edge neighbor is two LODs finer', () => {
+    const coarse = { face: CubeFace.PosZ, lod: 5, x: 4, y: 3 };
+    const fine = { face: CubeFace.PosZ, lod: 7, x: 20, y: 12 };
+    const leaves = new Set([tileKeyString(coarse), tileKeyString(fine)]);
+    expect(needsRestrictedSplit(coarse, leaves)).toBe(true);
+  });
+
+  it('enforces restricted quadtree by splitting coarse edge neighbors', () => {
+    const coarse = { face: CubeFace.PosZ, lod: 5, x: 4, y: 3 };
+    const fine = { face: CubeFace.PosZ, lod: 7, x: 20, y: 12 };
+    const leaves = new Set([tileKeyString(coarse), tileKeyString(fine)]);
+
+    enforceRestrictedQuadtree(leaves, 8);
+
+    expect(leaves.has(tileKeyString(coarse))).toBe(false);
+    expect(leaves.has(tileKeyString(fine))).toBe(true);
+    for (const id of leaves) {
+      const key = { face: CubeFace.PosZ, lod: Number(id.split('/')[1]), x: Number(id.split('/')[2]), y: Number(id.split('/')[3]) };
+      expect(needsRestrictedSplit(key, leaves)).toBe(false);
+    }
   });
 });

@@ -22,20 +22,36 @@ export interface RegionSummary {
   bounds?: RegionBounds;
 }
 
-export const REGION_PRESETS: Record<string, { name: string; bounds: RegionBounds }> = {
+export const REGION_PRESETS: Record<string, { name: string; bounds: RegionBounds; place: string }> = {
   munich: {
     name: 'Munich',
+    place: 'Bavaria, Germany',
     bounds: { minLat: 47.5, maxLat: 48.5, minLon: 10.5, maxLon: 12.0 },
   },
   alps: {
     name: 'Alps',
+    place: 'Alps, France / Italy / Switzerland',
     bounds: { minLat: 45.8, maxLat: 47.8, minLon: 6.8, maxLon: 8.8 },
   },
   'grand-canyon': {
     name: 'Grand Canyon',
+    place: 'Northern Arizona, USA',
     bounds: { minLat: 35.8, maxLat: 36.8, minLon: -112.5, maxLon: -111.5 },
   },
 };
+
+export function formatRegionLocation(bounds: RegionBounds): string {
+  const lat = (bounds.minLat + bounds.maxLat) * 0.5;
+  const lon = (bounds.minLon + bounds.maxLon) * 0.5;
+  const latHem = lat >= 0 ? 'N' : 'S';
+  const lonHem = lon >= 0 ? 'E' : 'W';
+  return `${Math.abs(lat).toFixed(2)}°${latHem}, ${Math.abs(lon).toFixed(2)}°${lonHem}`;
+}
+
+export function formatRegionHint(name: string, bounds: RegionBounds, place?: string): string {
+  const where = place ? `${place} · ` : '';
+  return `${name} — ${where}${formatRegionLocation(bounds)} (yellow box on globe)`;
+}
 
 export async function listRegions(): Promise<RegionSummary[]> {
   const regions: RegionSummary[] = [];

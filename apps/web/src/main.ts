@@ -5,27 +5,33 @@ import {
   REGION_PRESETS,
   RegionSummary,
   estimateImport,
+  formatRegionHint,
   listRegions,
   startImport,
   uploadFile,
   waitForImport,
 } from './import.js';
 
+const DEFAULT_PRESET = 'grand-canyon';
+const defaultPreset = REGION_PRESETS[DEFAULT_PRESET]!;
+
 const viewport = document.getElementById('viewport')!;
 const sidebar = document.getElementById('sidebar')!;
-const statusBar = document.getElementById('status-bar')!;
+const statusMessage = document.getElementById('status-message')!;
+const statusStats = document.getElementById('status-stats')!;
+const regionHint = document.getElementById('region-hint')!;
 const loadBtn = document.getElementById('load-cache') as HTMLButtonElement;
 
 const viewer = new PlanetViewer({ container: viewport });
 
 const regionState = {
   selectedRegion: '',
-  preset: 'munich',
-  name: 'Munich',
-  minLat: 47.5,
-  maxLat: 48.5,
-  minLon: 10.5,
-  maxLon: 12.0,
+  preset: DEFAULT_PRESET,
+  name: defaultPreset.name,
+  minLat: defaultPreset.bounds.minLat,
+  maxLat: defaultPreset.bounds.maxLat,
+  minLon: defaultPreset.bounds.minLon,
+  maxLon: defaultPreset.bounds.maxLon,
   demPath: '',
   osmPath: '',
 };
@@ -34,13 +40,27 @@ let savedRegions: RegionSummary[] = [];
 let bboxPickCorner: { lat: number; lon: number } | null = null;
 let isImporting = false;
 
-viewer.onStatusUpdate = (lat, lon, alt, lod) => {
+function formatTriangles(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2)}M`;
+  if (count >= 10_000) return `${(count / 1_000).toFixed(1)}K`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(2)}K`;
+  return String(count);
+}
+
+function setStatus(message: string): void {
+  statusMessage.textContent = message;
+}
+
+viewer.onStatusUpdate = (lat, lon, alt, lod, render) => {
   if (!isImporting) {
     const lodText =
       lod && lod.count > 0
         ? `  LOD ${lod.minLod === lod.maxLod ? lod.minLod : `${lod.minLod}–${lod.maxLod}`} (${lod.count} tiles${lod.flatMerged ? `, ${lod.flatMerged} flat` : ''})`
         : '';
-    statusBar.textContent = `Lat ${lat.toFixed(4)}°  Lon ${lon.toFixed(4)}°  Alt ${(alt / 1000).toFixed(1)} km${lodText}  (Shift+click bbox)`;
+    setStatus(`Lat ${lat.toFixed(4)}°  Lon ${lon.toFixed(4)}°  Alt ${(alt / 1000).toFixed(1)} km${lodText}  (Shift+click bbox)`);
+  }
+  if (render) {
+    statusStats.textContent = `${Math.round(render.fps)} FPS  ·  ${formatTriangles(render.renderedTriangles)} rendered tris`;
   }
 };
 
@@ -55,22 +75,8 @@ regionFolder
   .add(regionState, 'preset', Object.keys(REGION_PRESETS))
   .name('Preset')
   .onChange((key: string) => {
-    const p = REGION_PRESETS[key];
-    if (!p) return;
-    regionState.name = p.name;
-    regionState.minLat = p.bounds.minLat;
-    regionState.maxLat = p.bounds.maxLat;
-    regionState.minLon = p.bounds.minLon;
-    regionState.maxLon = p.bounds.maxLon;
     const saved = savedRegions.find((r) => r.id === key);
-    if (saved) {
-      regionState.selectedRegion = saved.id;
-      regionListCtrl.updateDisplay();
-      void loadSelectedRegion();
-    } else {
-      updatePreview();
-    }
-    regionFolder.controllers.forEach((c) => c.updateDisplay());
+    applyPreset(key, { loadSaved: !!saved });
   });
 
 regionFolder.add(regionState, 'name').name('Name');
@@ -128,9 +134,13 @@ layers.add(viewer.editorState, 'showWater').name('Water').onChange(() => viewer.
 const lod = gui.addFolder('LOD Debug');
 lod.add(viewer.editorState, 'sseThreshold', 0.5, 16, 0.5).name('LOD Detail');
 lod.add(viewer.editorState, 'flatCompression').name('Merge Flat Areas');
-lod.add(viewer.editorState, 'flatThresholdM', 5, 200, 5).name('Flat Threshold (m)');
+lod
+  .add(viewer.editorState, 'flatThresholdM', 50, 5000, 50)
+  .name('Planar Error (m)')
+  .onChange(() => viewer.applyEditorState());
+lod.add(viewer.editorState, 'restrictedQuadtree').name('Restricted Quadtree');
 lod.add(viewer.editorState, 'skirtDepth', 0, 2000, 50).name('Skirt Depth');
-lod.add(viewer.editorState, 'showWireframe').name('Wireframe');
+lod.add(viewer.editorState, 'showWireframe').name('Wireframe (LOD colors)');
 lod.add(viewer.editorState, 'showQuadtree').name('Show LOD (color = detail)');
 
 const shading = gui.addFolder('Shading');
@@ -147,6 +157,42 @@ function currentBounds(): RegionBounds {
     minLon: regionState.minLon,
     maxLon: regionState.maxLon,
   };
+}
+
+function currentPresetMeta(): { name: string; place?: string } {
+  const preset = REGION_PRESETS[regionState.preset];
+  return { name: regionState.name, place: preset?.place };
+}
+
+function updateRegionHint(loaded = false): void {
+  const bounds = currentBounds();
+  const { name, place } = currentPresetMeta();
+  const est = estimateImport(bounds);
+  const location = formatRegionHint(name, bounds, place);
+  regionHint.hidden = false;
+  regionHint.innerHTML = loaded
+    ? `<strong>${name}</strong><span class="region-hint-sub">${location}<br/>Terrain loaded — orbit to explore canyon relief.</span>`
+    : `<strong>${name}</strong><span class="region-hint-sub">${location}<br/>Click <em>Load</em> (cached) or <em>Import</em> (~${est.tileCount} tiles).</span>`;
+}
+
+function applyPreset(key: string, options?: { loadSaved?: boolean }): void {
+  const p = REGION_PRESETS[key];
+  if (!p) return;
+  regionState.preset = key;
+  regionState.name = p.name;
+  regionState.minLat = p.bounds.minLat;
+  regionState.maxLat = p.bounds.maxLat;
+  regionState.minLon = p.bounds.minLon;
+  regionState.maxLon = p.bounds.maxLon;
+  const saved = savedRegions.find((r) => r.id === key);
+  if (options?.loadSaved && saved) {
+    regionState.selectedRegion = saved.id;
+    regionListCtrl.updateDisplay();
+    void loadSelectedRegion();
+  } else {
+    updatePreview();
+  }
+  regionFolder.controllers.forEach((c) => c.updateDisplay());
 }
 
 function syncFormFromRegion(region: RegionSummary): void {
@@ -175,8 +221,9 @@ function updatePreview(): void {
   viewer.setRegionBounds(bounds);
   viewer.flyToPreview(bounds);
   const est = estimateImport(bounds);
-  statusBar.textContent =
-    `${regionState.name}: yellow box shows area — Import to fetch elevation (~${est.tileCount} tiles, LOD ${est.maxLod})`;
+  const { name, place } = currentPresetMeta();
+  updateRegionHint(false);
+  setStatus(`${formatRegionHint(name, bounds, place)} — Import for elevation (~${est.tileCount} tiles)`);
 }
 
 async function refreshRegionList(): Promise<void> {
@@ -193,6 +240,19 @@ async function refreshRegionList(): Promise<void> {
     regionState.selectedRegion = '';
   }
   regionListCtrl.updateDisplay();
+}
+
+async function tryLoadRegionalCache(regionId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/cache/regions/${regionId}/manifest.json`);
+    if (!res.ok) return false;
+    regionState.selectedRegion = regionId;
+    regionListCtrl.updateDisplay();
+    await loadSelectedRegion();
+    return loadBtn.textContent !== 'Load Failed';
+  } catch {
+    return false;
+  }
 }
 
 async function loadSelectedRegion(): Promise<void> {
@@ -212,10 +272,12 @@ async function loadSelectedRegion(): Promise<void> {
       });
     }
     loadBtn.textContent = 'Loaded';
-    statusBar.textContent = `Loaded ${regionState.name} (${viewer.activeSlots.size} terrain tiles)`;
+    updateRegionHint(true);
+    setStatus(`Loaded ${regionState.name} (${viewer.activeSlots.size} terrain tiles) — ${formatRegionHint(regionState.name, viewer.manifest?.bounds ?? currentBounds(), currentPresetMeta().place)}`);
   } catch (err) {
     loadBtn.textContent = 'Load Failed';
-    statusBar.textContent = `Error: ${err}. Run pnpm demo-alps or use Import to fetch terrain.`;
+    updateRegionHint(false);
+    setStatus(`Error: ${err}. Run pnpm demo-grand-canyon or use Import to fetch terrain.`);
   }
 }
 
@@ -225,11 +287,11 @@ async function runImport(): Promise<void> {
   const bounds = currentBounds();
   const est = estimateImport(bounds);
   if (est.span > 2 + 1e-6) {
-    statusBar.textContent = `Region too large (${est.span.toFixed(1)}°) — max 2° per side. Shrink the bbox.`;
+    setStatus(`Region too large (${est.span.toFixed(1)}°) — max 2° per side. Shrink the bbox.`);
     isImporting = false;
     return;
   }
-  statusBar.textContent = `Importing ${regionState.name}… (LOD ${est.maxLod}, ~${est.tileCount} tiles)`;
+  setStatus(`Importing ${regionState.name}… (LOD ${est.maxLod}, ~${est.tileCount} tiles)`);
 
   try {
     const ping = await fetch('/api/regions');
@@ -243,7 +305,7 @@ async function runImport(): Promise<void> {
     });
 
     await waitForImport(regionId, (p) => {
-      statusBar.textContent = `Import ${regionState.name}: ${p.stage} ${Math.round(p.progress * 100)}%`;
+      setStatus(`Import ${regionState.name}: ${p.stage} ${Math.round(p.progress * 100)}%`);
     });
 
     regionState.selectedRegion = regionId;
@@ -251,9 +313,9 @@ async function runImport(): Promise<void> {
     await viewer.loadCache(`/cache/regions/${regionId}`, { fallbackUrl: '/cache/earth' });
     viewer.setRegionBounds(bounds);
     viewer.flyToPreview(bounds);
-    statusBar.textContent = `Imported ${regionState.name} (${regionId}) — ${viewer.activeSlots.size} tiles visible`;
+    setStatus(`Imported ${regionState.name} (${regionId}) — ${viewer.activeSlots.size} tiles visible`);
   } catch (err) {
-    statusBar.textContent = `Import failed: ${err}`;
+    setStatus(`Import failed: ${err}`);
   } finally {
     isImporting = false;
   }
@@ -266,9 +328,9 @@ loadBtn.addEventListener('click', async () => {
     regionState.selectedRegion = '';
     regionListCtrl.updateDisplay();
     loadBtn.textContent = 'Loaded';
-    statusBar.textContent = 'Earth baseline loaded';
+    setStatus('Earth baseline loaded');
   } catch (err) {
-    statusBar.textContent = `Load failed: ${err}. Run pnpm earth-baseline`;
+    setStatus(`Load failed: ${err}. Run pnpm earth-baseline`);
     loadBtn.textContent = 'Load Failed';
   }
 });
@@ -277,20 +339,20 @@ viewport.addEventListener('click', (e) => {
   if (!e.shiftKey) {
     const pick = viewer.pickLatLon(e.clientX, e.clientY);
     if (pick) {
-      statusBar.textContent = `Picked: Lat ${pick.lat.toFixed(5)}° Lon ${pick.lon.toFixed(5)}° Alt ${pick.alt.toFixed(0)} m`;
+      setStatus(`Picked: Lat ${pick.lat.toFixed(5)}° Lon ${pick.lon.toFixed(5)}° Alt ${pick.alt.toFixed(0)} m`);
     }
     return;
   }
 
   const pick = viewer.pickLatLon(e.clientX, e.clientY);
   if (!pick) {
-    statusBar.textContent = 'Shift+click on globe to set bbox corner';
+    setStatus('Shift+click on globe to set bbox corner');
     return;
   }
 
   if (!bboxPickCorner) {
     bboxPickCorner = { lat: pick.lat, lon: pick.lon };
-    statusBar.textContent = `BBox corner A: ${pick.lat.toFixed(4)}°, ${pick.lon.toFixed(4)}° — shift+click corner B`;
+    setStatus(`BBox corner A: ${pick.lat.toFixed(4)}°, ${pick.lon.toFixed(4)}° — shift+click corner B`);
   } else {
     regionState.minLat = Math.min(bboxPickCorner.lat, pick.lat);
     regionState.maxLat = Math.max(bboxPickCorner.lat, pick.lat);
@@ -301,41 +363,32 @@ viewport.addEventListener('click', (e) => {
     bboxPickCorner = null;
     regionFolder.controllers.forEach((c) => c.updateDisplay());
     updatePreview();
-    statusBar.textContent = 'BBox set from shift+click';
+    setStatus('BBox set from shift+click');
   }
 });
 
 void (async () => {
   await refreshRegionList();
 
-  const publicAlps = '/cache/regions/alps/manifest.json';
-  try {
-    const alpsRes = await fetch(publicAlps);
-    if (alpsRes.ok) {
-      regionState.selectedRegion = 'alps';
-      regionState.preset = 'alps';
-      const alps = savedRegions.find((r) => r.id === 'alps');
-      if (alps) syncFormFromRegion(alps);
-      regionFolder.controllers.forEach((c) => c.updateDisplay());
-      await loadSelectedRegion();
-      if (loadBtn.textContent !== 'Load Failed') {
-        statusBar.textContent = 'Loaded Alps demo terrain — adjust Height Scale for relief';
-      }
-      return;
+  applyPreset(DEFAULT_PRESET);
+  regionFolder.controllers.forEach((c) => c.updateDisplay());
+
+  const loadedGc = await tryLoadRegionalCache(DEFAULT_PRESET);
+
+  if (loadedGc) {
+    updateRegionHint(true);
+    setStatus(`Loaded ${regionState.name} demo terrain — yellow box marks the region`);
+  } else {
+    try {
+      await viewer.loadCache('/cache/earth', { flyTo: false });
+      loadBtn.textContent = 'Loaded';
+    } catch (err) {
+      loadBtn.textContent = 'Using Fallback Globe';
+      setStatus(
+        'Earth tiles unavailable — showing fallback globe. Run: pnpm earth-baseline && restart dev server.',
+      );
+      console.warn('Earth baseline load failed:', err);
     }
-  } catch {
-    // no bundled alps
-  }
-
-  updatePreview();
-
-  try {
-    await viewer.loadCache('/cache/earth', { flyTo: false });
-    loadBtn.textContent = 'Loaded';
-  } catch (err) {
-    loadBtn.textContent = 'Using Fallback Globe';
-    statusBar.textContent =
-      'Earth tiles unavailable — showing fallback globe. Run: pnpm earth-baseline && restart dev server.';
-    console.warn('Earth baseline load failed:', err);
+    updateRegionHint(false);
   }
 })();

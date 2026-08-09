@@ -83,6 +83,35 @@ body,
   position: relative;
 }
 
+.region-hint {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  max-width: min(420px, calc(100% - 300px));
+  padding: 10px 14px;
+  background: rgba(10, 10, 18, 0.82);
+  border: 1px solid #ffcc22;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: #ffe9a8;
+  pointer-events: none;
+  z-index: 2;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45);
+}
+
+.region-hint strong {
+  display: block;
+  font-size: 14px;
+  color: #fff;
+  margin-bottom: 4px;
+}
+
+.region-hint .region-hint-sub {
+  color: #c8c8d8;
+  font-size: 12px;
+}
+
 #sidebar {
   width: 280px;
   background: #12121a;
@@ -92,12 +121,28 @@ body,
 }
 
 #status-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
   padding: 6px 16px;
   font-size: 12px;
   font-family: monospace;
   background: #12121a;
   border-top: 1px solid #2a2a38;
   flex-shrink: 0;
+}
+
+#status-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#status-stats {
+  flex-shrink: 0;
+  color: #8ac;
 }
 
 .lil-gui.root {

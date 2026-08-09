@@ -7,6 +7,7 @@ import {
   TileKey,
   childTileKey,
   decodeChunk,
+  enforceRestrictedQuadtree,
   faceUvToWorld,
   geometricErrorForLod,
   isChunkFlat,
@@ -32,8 +33,10 @@ export interface LodConfig {
   regionBounds?: RegionBounds;
   /** Merge flat tiles into coarser LOD instead of splitting. */
   flatCompression: boolean;
-  /** Max height range (m) to treat a loaded tile as flat. */
+  /** Max planar deviation (m) to treat a tile as flat. */
   flatThresholdM: number;
+  /** Enforce 2:1 LOD balance between adjacent leaves (prevents T-junctions). */
+  restrictedQuadtree: boolean;
 }
 
 export interface QuadtreeNode {
@@ -55,6 +58,10 @@ export class QuadtreeManager {
   readonly loading = new Map<string, AbortController>();
   readonly pendingQueue: TileKey[] = [];
   readonly flatTiles = new Set<string>();
+  /** Tiles confirmed non-planar; may split without keeping parent chunk resident. */
+  private readonly mustSplitTiles = new Set<string>();
+  private lastFlatThreshold = NaN;
+  private lastFlatCompression = false;
 
   onTileLoaded?: (displayKey: TileKey, chunk: DecodedChunk, sourceKey: TileKey) => void;
   onTileEvicted?: (key: TileKey) => void;
@@ -71,6 +78,7 @@ export class QuadtreeManager {
       regionBounds: config.regionBounds ?? manifest.bounds,
       flatCompression: config.flatCompression ?? true,
       flatThresholdM: config.flatThresholdM ?? 35,
+      restrictedQuadtree: config.restrictedQuadtree ?? true,
     };
 
     this.roots =
@@ -118,6 +126,19 @@ export class QuadtreeManager {
   }
 
   update(camera: THREE.Camera, viewportHeight: number): void {
+    const prevThreshold = this.lastFlatThreshold;
+    const prevCompression = this.lastFlatCompression;
+
+    if (
+      this.config.flatCompression !== prevCompression ||
+      (this.config.flatCompression && this.config.flatThresholdM !== prevThreshold)
+    ) {
+      this.flatTiles.clear();
+      this.mustSplitTiles.clear();
+    }
+    this.lastFlatCompression = this.config.flatCompression;
+    this.lastFlatThreshold = this.config.flatThresholdM;
+
     this.desiredLeaves.clear();
 
     const frustum = new THREE.Frustum();
@@ -129,6 +150,10 @@ export class QuadtreeManager {
 
     for (const root of this.roots) {
       this.traverse(root, camera, viewportHeight, frustum);
+    }
+
+    if (this.config.restrictedQuadtree) {
+      enforceRestrictedQuadtree(this.desiredLeaves, this.manifest.maxLod);
     }
 
     this.syncLoading();
@@ -211,6 +236,12 @@ export class QuadtreeManager {
         return;
       }
 
+      const id = tileKeyString(node.key);
+      if (this.config.flatCompression && !this.loadedChunks.has(id) && !this.mustSplitTiles.has(id)) {
+        this.desiredLeaves.add(id);
+        return;
+      }
+
       if (!node.children) {
         node.children = [
           this.createNode(childTileKey(node.key, 0, 0)),
@@ -229,18 +260,26 @@ export class QuadtreeManager {
 
   /** True when we know this tile should not split further (flat or under a flat ancestor). */
   private shouldStayAtLod(key: TileKey): boolean {
-    if (isUnderFlatAncestor(key, this.flatTiles)) return true;
-
     const id = tileKeyString(key);
-    if (this.flatTiles.has(id)) return true;
+    if (isUnderFlatAncestor(key, this.flatTiles)) {
+      this.flatTiles.add(id);
+      return true;
+    }
+
+    if (this.flatTiles.has(id)) {
+      return true;
+    }
 
     const chunk = this.loadedChunks.get(id);
     if (!chunk) return false;
 
-    if (isChunkFlat(chunk, this.config.flatThresholdM)) {
+    const flat = isChunkFlat(chunk, this.config.flatThresholdM);
+
+    if (flat) {
       this.flatTiles.add(id);
       return true;
     }
+    this.mustSplitTiles.add(id);
     return false;
   }
 
@@ -319,6 +358,9 @@ export class QuadtreeManager {
       }
       if (isChunkFlat(chunk, this.config.flatThresholdM)) {
         this.flatTiles.add(loadedId);
+        if (loadedId !== requestedId) {
+          this.flatTiles.add(requestedId);
+        }
       }
       this.onTileLoaded?.(parseTileKey(requestedId), chunk, resolvedKey);
     } catch (err) {
@@ -341,6 +383,13 @@ export class QuadtreeManager {
 
   getChunk(key: TileKey): DecodedChunk | undefined {
     return this.loadedChunks.get(tileKeyString(key));
+  }
+
+  /** True when mesh decimation should treat this tile as planar. */
+  isMeshFlat(key: TileKey): boolean {
+    const id = tileKeyString(key);
+    if (this.flatTiles.has(id)) return true;
+    return isUnderFlatAncestor(key, this.flatTiles);
   }
 
   /** Source tile key when display key was resolved via parent fallback. */

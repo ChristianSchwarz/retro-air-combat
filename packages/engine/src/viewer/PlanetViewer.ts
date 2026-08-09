@@ -3,10 +3,13 @@ import {
   CubeFace,
   DecodedChunk,
   MANIFEST_FILENAME,
+  PATCH_SIZE,
   RegionBounds,
   TileKey,
   latLonToDirection,
+  meshGridSizeForDisplay,
   regionCenter,
+  stitchSameLodEdges,
   tileKeyString,
   worldToLatLonAlt,
 } from '@retro/shared';
@@ -14,7 +17,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GeometryPool, createMaskTexture, type PatchMesh } from '../mesh/GeometryPool.js';
 import { QuadtreeManager } from '../lod/QuadtreeManager.js';
-import { createTerrainMaterial, updateTerrainMaterial } from '../shaders/TerrainMaterial.js';
+import { createTerrainMaterial, disposeTerrainMaterial, isTerrainMaterial, lodLevelColor, updateTerrainMaterial, type TerrainMaterial } from '../shaders/TerrainMaterial.js';
 
 /** Render planets in kilometers so GPU float32 vertex precision stays stable. */
 const SCENE_SCALE = 1000;
@@ -29,6 +32,11 @@ export interface PlanetViewerOptions {
   sseThreshold?: number;
 }
 
+export interface RenderStats {
+  fps: number;
+  renderedTriangles: number;
+}
+
 export interface EditorState {
   showDem: boolean;
   showRoads: boolean;
@@ -39,6 +47,7 @@ export interface EditorState {
   skirtDepth: number;
   flatCompression: boolean;
   flatThresholdM: number;
+  restrictedQuadtree: boolean;
   atmosphereStrength: number;
   heightScale: number;
 }
@@ -49,7 +58,7 @@ export class PlanetViewer {
   readonly camera: THREE.PerspectiveCamera;
   readonly controls: OrbitControls;
   readonly geometryPool: GeometryPool;
-  readonly terrainMaterial: THREE.MeshBasicMaterial;
+  readonly terrainMaterial: TerrainMaterial;
   readonly debugGroup: THREE.Group;
   readonly regionOutlineGroup: THREE.Group;
   private readonly worldGroup: THREE.Group;
@@ -70,14 +79,25 @@ export class PlanetViewer {
     sseThreshold: 4.0,
     skirtDepth: 500,
     flatCompression: true,
-    flatThresholdM: 35,
+    flatThresholdM: 500,
+    restrictedQuadtree: true,
     atmosphereStrength: 0.3,
     heightScale: 1.5,
   };
 
-  onStatusUpdate?: (lat: number, lon: number, alt: number, lod?: { count: number; minLod: number; maxLod: number; flatMerged?: number }) => void;
+  onStatusUpdate?: (
+    lat: number,
+    lon: number,
+    alt: number,
+    lod?: { count: number; minLod: number; maxLod: number; flatMerged?: number },
+    render?: RenderStats,
+  ) => void;
   private animationId = 0;
-  private readonly keyToMaterial = new Map<string, THREE.MeshBasicMaterial>();
+  private lastFrameTime = performance.now();
+  private fpsFrameCount = 0;
+  private fpsAccumMs = 0;
+  private displayedFps = 0;
+  private readonly keyToMaterial = new Map<string, TerrainMaterial>();
   private readonly cacheBaseUrl: string;
 
   constructor(options: PlanetViewerOptions) {
@@ -152,6 +172,7 @@ export class PlanetViewer {
       regionBounds: this.manifest.bounds,
       flatCompression: this.editorState.flatCompression,
       flatThresholdM: this.editorState.flatThresholdM,
+      restrictedQuadtree: this.editorState.restrictedQuadtree,
     });
 
     this.quadtree.onTileLoaded = (displayKey, chunk, sourceKey) => {
@@ -196,7 +217,7 @@ export class PlanetViewer {
     while (this.regionOutlineGroup.children.length) {
       const child = this.regionOutlineGroup.children[0];
       this.regionOutlineGroup.remove(child);
-      if (child instanceof THREE.Line || child instanceof THREE.LineLoop) {
+      if (child instanceof THREE.Mesh || child instanceof THREE.Line || child instanceof THREE.LineLoop) {
         child.geometry.dispose();
         (child.material as THREE.Material).dispose();
       }
@@ -234,9 +255,20 @@ export class PlanetViewer {
     const geo = new THREE.BufferGeometry().setFromPoints(points);
     const line = new THREE.LineLoop(
       geo,
-      new THREE.LineBasicMaterial({ color: 0xffcc22, transparent: true, opacity: 1.0 }),
+      new THREE.LineBasicMaterial({ color: 0xffcc22, transparent: true, opacity: 0.85 }),
     );
     this.regionOutlineGroup.add(line);
+
+    const center = regionCenter(bounds);
+    const cDir = latLonToDirection(center.lat, center.lon);
+    const spanDeg = Math.max(bounds.maxLat - bounds.minLat, bounds.maxLon - bounds.minLon);
+    const markerR = r * Math.min(Math.max(spanDeg * 0.00008, 0.00003), 0.00012);
+    const marker = new THREE.Mesh(
+      new THREE.SphereGeometry(markerR, 8, 8),
+      new THREE.MeshBasicMaterial({ color: 0xffcc22 }),
+    );
+    marker.position.set(cDir.x * r * 1.001, cDir.y * r * 1.001, cDir.z * r * 1.001);
+    this.regionOutlineGroup.add(marker);
   }
 
   pickLatLon(clientX: number, clientY: number): { lat: number; lon: number; alt: number } | null {
@@ -266,16 +298,15 @@ export class PlanetViewer {
       showRoads: this.editorState.showRoads,
       showWater: this.editorState.showWater,
       heightScale: this.editorState.heightScale,
-      atmosphereStrength: this.editorState.atmosphereStrength,
       planetRadius: this.scenePlanetRadius,
-      cameraPosition: this.camera.position,
+      skirtDepth: toScene(this.editorState.skirtDepth),
     };
     for (const mat of this.keyToMaterial.values()) {
       updateTerrainMaterial(mat, opts);
     }
     updateTerrainMaterial(this.terrainMaterial, opts);
-    if (this.fallbackGlobe.material instanceof THREE.MeshBasicMaterial) {
-      updateTerrainMaterial(this.fallbackGlobe.material, opts);
+    if (isTerrainMaterial(meshMaterial(this.fallbackGlobe))) {
+      updateTerrainMaterial(meshMaterial(this.fallbackGlobe), opts);
     }
     this.refreshActivePatchGeometry();
   }
@@ -283,13 +314,77 @@ export class PlanetViewer {
   private refreshActivePatchGeometry(): void {
     if (!this.quadtree) return;
     for (const [id, slot] of this.activeSlots) {
+      this.updateActivePatch(id, slot);
+    }
+    this.refreshEdgeStitch();
+  }
+
+  /** Re-upload height maps with edge snapping once all neighbor grid sizes are known. */
+  private refreshEdgeStitch(): void {
+    if (!this.quadtree || this.activeSlots.size === 0) return;
+    const leaves = this.quadtree.desiredLeaves;
+    const heightsById = new Map<string, Float32Array>();
+    const meshGridSizeById = new Map<string, number>();
+
+    for (const [id, slot] of this.activeSlots) {
       const patch = this.geometryPool.pool[slot];
       if (!patch?.key) continue;
       const chunk = this.quadtree.getChunk(patch.key);
-      const material = this.keyToMaterial.get(id);
-      if (!chunk || !material) continue;
-      this.geometryPool.updatePatch(patch, chunk, material, this.editorState.heightScale);
+      if (!chunk) continue;
+      const sourceKey = this.quadtree.getSourceKey(patch.key);
+      const fallback = tileKeyString(sourceKey) !== tileKeyString(patch.key);
+      const h = this.geometryPool.preparePatchHeights(
+        chunk,
+        patch.key,
+        fallback ? sourceKey : undefined,
+      );
+      heightsById.set(id, h);
+      meshGridSizeById.set(
+        id,
+        meshGridSizeForDisplay(h, this.editorState.flatThresholdM, {
+          gridSize: PATCH_SIZE,
+          chunk,
+          underFlatAncestor: this.quadtree.isMeshFlat(patch.key),
+        }),
+      );
     }
+
+    stitchSameLodEdges(leaves, meshGridSizeById, heightsById, PATCH_SIZE);
+
+    const stitchContext = { leaves, meshGridSizeById, heightsById };
+    for (const [id, slot] of this.activeSlots) {
+      this.updateActivePatch(id, slot, stitchContext);
+    }
+  }
+
+  private updateActivePatch(
+    id: string,
+    slot: number,
+    stitchContext?: {
+      leaves: ReadonlySet<string>;
+      meshGridSizeById: ReadonlyMap<string, number>;
+      heightsById?: ReadonlyMap<string, Float32Array>;
+    },
+  ): void {
+    if (!this.quadtree) return;
+    const patch = this.geometryPool.pool[slot];
+    if (!patch?.key) return;
+    const chunk = this.quadtree.getChunk(patch.key);
+    const material = this.keyToMaterial.get(id);
+    if (!chunk || !material) return;
+    const sourceKey = this.quadtree.getSourceKey(patch.key);
+    const fallback = tileKeyString(sourceKey) !== tileKeyString(patch.key);
+    this.geometryPool.updatePatch(
+      patch,
+      chunk,
+      material,
+      this.editorState.heightScale,
+      patch.key,
+      fallback ? sourceKey : undefined,
+      this.editorState.flatThresholdM,
+      this.quadtree.isMeshFlat(patch.key),
+      stitchContext,
+    );
   }
 
   private resetTerrainState(): void {
@@ -316,9 +411,10 @@ export class PlanetViewer {
       material = createTerrainMaterial({
         showRoads: this.editorState.showRoads,
         showWater: this.editorState.showWater,
-        atmosphereStrength: this.editorState.atmosphereStrength,
         heightScale: this.editorState.heightScale,
         planetRadius: this.scenePlanetRadius,
+        lod: displayKey.lod,
+        maxLod: this.manifest?.maxLod ?? displayKey.lod,
       });
       if (chunk.osmRoadMask) {
         updateTerrainMaterial(material, { roadMask: createMaskTexture(chunk.osmRoadMask) });
@@ -339,7 +435,7 @@ export class PlanetViewer {
     displayKey: TileKey,
     chunk: DecodedChunk,
     sourceKey: TileKey,
-    material: THREE.MeshBasicMaterial,
+    material: TerrainMaterial,
   ): void {
     const fallback = tileKeyString(sourceKey) !== tileKeyString(displayKey);
     this.geometryPool.updatePatch(
@@ -349,6 +445,8 @@ export class PlanetViewer {
       this.editorState.heightScale,
       displayKey,
       fallback ? sourceKey : undefined,
+      this.editorState.flatThresholdM,
+      this.quadtree?.isMeshFlat(displayKey) ?? false,
     );
   }
 
@@ -374,9 +472,10 @@ export class PlanetViewer {
         material = createTerrainMaterial({
           showRoads: this.editorState.showRoads,
           showWater: this.editorState.showWater,
-          atmosphereStrength: this.editorState.atmosphereStrength,
           heightScale: this.editorState.heightScale,
           planetRadius: this.scenePlanetRadius,
+          lod: displayKey.lod,
+          maxLod: this.manifest?.maxLod ?? displayKey.lod,
         });
         if (chunk.osmRoadMask) {
           updateTerrainMaterial(material, { roadMask: createMaskTexture(chunk.osmRoadMask) });
@@ -393,6 +492,7 @@ export class PlanetViewer {
     }
 
     this.fallbackGlobe.visible = this.activeSlots.size === 0;
+    this.refreshEdgeStitch();
   }
 
   private onTileEvicted(key: TileKey): void {
@@ -404,7 +504,7 @@ export class PlanetViewer {
     }
     const mat = this.keyToMaterial.get(id);
     if (mat) {
-      mat.dispose();
+      disposeTerrainMaterial(mat);
       this.keyToMaterial.delete(id);
     }
   }
@@ -418,9 +518,51 @@ export class PlanetViewer {
       this.quadtree.config.skirtDepth = toScene(this.editorState.skirtDepth);
       this.quadtree.config.flatCompression = this.editorState.flatCompression;
       this.quadtree.config.flatThresholdM = this.editorState.flatThresholdM;
+      this.quadtree.config.restrictedQuadtree = this.editorState.restrictedQuadtree;
       this.quadtree.update(this.camera, this.renderer.domElement.clientHeight);
       this.syncActiveMeshes();
       this.updateDebugOverlay();
+    }
+
+    for (const patch of this.geometryPool.pool) {
+      const mat = meshMaterial(patch.mesh);
+      if (isTerrainMaterial(mat)) {
+        mat.wireframe = this.editorState.showWireframe;
+        const maxLod = this.manifest?.maxLod ?? 0;
+        const lod = patch.key?.lod ?? 0;
+        updateTerrainMaterial(mat, {
+          showRoads: this.editorState.showRoads,
+          showWater: this.editorState.showWater,
+          heightScale: this.editorState.heightScale,
+          skirtDepth: toScene(this.editorState.skirtDepth),
+          planetRadius: this.scenePlanetRadius,
+          wireframeTint: this.editorState.showWireframe,
+          lodColor: lodLevelColor(lod, maxLod),
+        });
+      }
+      patch.mesh.visible = this.editorState.showDem && patch.key !== null;
+    }
+
+    const fallbackMat = meshMaterial(this.fallbackGlobe);
+    if (isTerrainMaterial(fallbackMat)) {
+      updateTerrainMaterial(fallbackMat, {
+        showRoads: this.editorState.showRoads,
+        showWater: this.editorState.showWater,
+      });
+    }
+
+    this.renderer.info.reset();
+    this.renderer.render(this.scene, this.camera);
+
+    const now = performance.now();
+    const dt = now - this.lastFrameTime;
+    this.lastFrameTime = now;
+    this.fpsFrameCount++;
+    this.fpsAccumMs += dt;
+    if (this.fpsAccumMs >= 500) {
+      this.displayedFps = (this.fpsFrameCount / this.fpsAccumMs) * 1000;
+      this.fpsFrameCount = 0;
+      this.fpsAccumMs = 0;
     }
 
     const status = worldToLatLonAlt(
@@ -432,21 +574,10 @@ export class PlanetViewer {
       this.manifest?.planetRadius,
     );
     const lodStats = this.quadtree?.getLodStats();
-    this.onStatusUpdate?.(status.lat, status.lon, status.alt, lodStats);
-
-    for (const patch of this.geometryPool.pool) {
-      if (patch.mesh.material instanceof THREE.MeshBasicMaterial) {
-        patch.mesh.material.wireframe = this.editorState.showWireframe;
-        updateTerrainMaterial(patch.mesh.material, { cameraPosition: this.camera.position });
-      }
-      patch.mesh.visible = this.editorState.showDem && patch.key !== null;
-    }
-
-    if (this.fallbackGlobe.material instanceof THREE.MeshBasicMaterial) {
-      updateTerrainMaterial(this.fallbackGlobe.material, { cameraPosition: this.camera.position });
-    }
-
-    this.renderer.render(this.scene, this.camera);
+    this.onStatusUpdate?.(status.lat, status.lon, status.alt, lodStats, {
+      fps: this.displayedFps,
+      renderedTriangles: this.renderer.info.render.triangles,
+    });
   };
 
   private updateDebugOverlay(): void {
@@ -465,8 +596,7 @@ export class PlanetViewer {
     for (const leaf of leaves) {
       const geo = new THREE.BoxGeometry(1, 1, 1);
       const edges = new THREE.EdgesGeometry(geo);
-      const t = maxLod > 0 ? leaf.key.lod / maxLod : 0;
-      const color = new THREE.Color().setHSL(0.38 - t * 0.38, 0.85, 0.52);
+      const color = lodLevelColor(leaf.key.lod, maxLod);
       const line = new THREE.LineSegments(
         edges,
         new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.65 }),
@@ -490,8 +620,8 @@ export class PlanetViewer {
   dispose(): void {
     cancelAnimationFrame(this.animationId);
     this.geometryPool.dispose();
-    this.terrainMaterial.dispose();
-    for (const mat of this.keyToMaterial.values()) mat.dispose();
+    disposeTerrainMaterial(this.terrainMaterial);
+    for (const mat of this.keyToMaterial.values()) disposeTerrainMaterial(mat);
     this.renderer.dispose();
   }
 }
@@ -499,4 +629,9 @@ export class PlanetViewer {
 function parseTileKeyFromString(id: string): TileKey {
   const [face, lod, x, y] = id.split('/').map(Number);
   return { face: face as CubeFace, lod, x, y };
+}
+
+function meshMaterial(mesh: THREE.Mesh): THREE.Material {
+  const material = mesh.material;
+  return Array.isArray(material) ? material[0] : material;
 }

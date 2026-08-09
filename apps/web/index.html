@@ -16,9 +16,13 @@
       </header>
       <main class="viewport-container">
         <div id="viewport"></div>
+        <div id="region-hint" class="region-hint" hidden></div>
         <aside id="sidebar"></aside>
       </main>
-      <footer id="status-bar">Pick a saved region or preset, then Load or Import.</footer>
+      <footer id="status-bar">
+        <span id="status-message">Grand Canyon preset — yellow box marks where terrain appears after Load or Import.</span>
+        <span id="status-stats"></span>
+      </footer>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

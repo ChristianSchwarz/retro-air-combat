@@ -1,7 +1,12 @@
 /** Planet and tile constants shared between pipeline and runtime. */
+/** Height-field resolution baked into each tile chunk. */
 export const PATCH_SIZE = 65;
 export const PATCH_VERTS = PATCH_SIZE * PATCH_SIZE;
 export const PATCH_CELLS = PATCH_SIZE - 1;
+/** Render mesh grid resolution (samples PATCH_SIZE height field in shader). */
+export const MESH_GRID_SIZE = 33;
+export const MESH_GRID_VERTS = MESH_GRID_SIZE * MESH_GRID_SIZE;
+export const MESH_GRID_CELLS = MESH_GRID_SIZE - 1;
 export const MAX_LOD = 16;
 export const DEFAULT_PLANET_RADIUS = 6_371_000; // meters (Earth)
 export const OSM_MASK_SIZE = 256;

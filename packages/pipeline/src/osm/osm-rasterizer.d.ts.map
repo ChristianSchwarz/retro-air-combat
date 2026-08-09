@@ -1,0 +1,1 @@
+{"version":3,"file":"osm-rasterizer.d.ts","sourceRoot":"","sources":["osm-rasterizer.ts"],"names":[],"mappings":"AAAA,OAAO,EAEL,OAAO,EAGR,MAAM,eAAe,CAAC;AACvB,OAAO,EAAE,OAAO,EAAwC,MAAM,iBAAiB,CAAC;AAyGhF,wBAAgB,iBAAiB,CAAC,GAAG,EAAE,OAAO,EAAE,GAAG,EAAE,OAAO,GAAG,UAAU,CAOxE;AAED,wBAAgB,kBAAkB,CAAC,GAAG,EAAE,OAAO,EAAE,GAAG,EAAE,OAAO,GAAG,UAAU,CAWzE"}

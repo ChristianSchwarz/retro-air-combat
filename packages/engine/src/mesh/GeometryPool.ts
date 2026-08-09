@@ -1,21 +1,36 @@
 import {
   DecodedChunk,
+  MESH_GRID_SIZE,
   OSM_MASK_SIZE,
   PATCH_SIZE,
+  TileEdge,
   TileKey,
+  edgesNeedingSnap,
   faceUvToDirection,
+  findAdjacentLeafAlongEdge,
+  meshGridSizeForDisplay,
   sampleGridUv,
+  snapMeshEdgesToNeighbors,
+  snapMeshEdgesToWorldLine,
   tileBounds,
   tileKeyString,
+  type NeighborEdgeInfo,
 } from '@retro/shared';
 import * as THREE from 'three';
-import { heightToTerrainColor } from '../shaders/TerrainMaterial.js';
+import {
+  createHeightTexture,
+  createTerrainMaterial,
+  disposeTerrainMaterial,
+  isTerrainMaterial,
+  type TerrainMaterial,
+} from '../shaders/TerrainMaterial.js';
 
 export interface PatchMesh {
   mesh: THREE.Mesh;
   geometry: THREE.BufferGeometry;
   key: TileKey | null;
   slot: number;
+  gridSize: number;
 }
 
 export class GeometryPool {
@@ -29,12 +44,12 @@ export class GeometryPool {
     this.pool = [];
 
     for (let i = 0; i < poolSize; i++) {
-      const geometry = createPatchGeometry(PATCH_SIZE);
-      const material = new THREE.MeshStandardMaterial({ color: 0x888888 });
+      const geometry = createPatchGeometry(MESH_GRID_SIZE);
+      const material = createTerrainMaterial({ planetRadius });
       const mesh = new THREE.Mesh(geometry, material);
       mesh.frustumCulled = false;
       mesh.visible = false;
-      this.pool.push({ mesh, geometry, key: null, slot: i });
+      this.pool.push({ mesh, geometry, key: null, slot: i, gridSize: MESH_GRID_SIZE });
     }
   }
 
@@ -56,6 +71,18 @@ export class GeometryPool {
     patch.mesh.visible = false;
   }
 
+  /** Height field for a patch before edge stitching (used to batch same-LOD seams). */
+  preparePatchHeights(
+    chunk: DecodedChunk,
+    displayKey: TileKey,
+    sourceKey?: TileKey,
+  ): Float32Array {
+    if (sourceKey && tileKeyString(sourceKey) !== tileKeyString(displayKey)) {
+      return subsampleHeights(chunk, sourceKey, displayKey);
+    }
+    return chunk.heights.slice();
+  }
+
   updatePatch(
     patch: PatchMesh,
     chunk: DecodedChunk,
@@ -63,45 +90,114 @@ export class GeometryPool {
     heightScale = 1.0,
     displayKey?: TileKey,
     sourceKey?: TileKey,
+    flatThresholdM = 500,
+    underFlatAncestor = false,
+    stitchContext?: {
+      leaves: ReadonlySet<string>;
+      meshGridSizeById: ReadonlyMap<string, number>;
+      heightsById?: ReadonlyMap<string, Float32Array>;
+    },
   ): void {
     const key = displayKey ?? chunk.key;
+    const id = tileKeyString(key);
     const heights =
-      sourceKey && tileKeyString(sourceKey) !== tileKeyString(key)
+      stitchContext?.heightsById?.get(id)?.slice() ??
+      (sourceKey && tileKeyString(sourceKey) !== tileKeyString(key)
         ? subsampleHeights(chunk, sourceKey, key)
-        : chunk.heights;
-    const positions = patch.geometry.getAttribute('position') as THREE.BufferAttribute;
-    const normals = patch.geometry.getAttribute('normal') as THREE.BufferAttribute;
-    let colors = patch.geometry.getAttribute('color') as THREE.BufferAttribute | undefined;
-    if (!colors) {
-      colors = new THREE.BufferAttribute(new Float32Array(positions.count * 3), 3);
-      patch.geometry.setAttribute('color', colors);
-    }
+        : chunk.heights.slice());
+
+    const gridSize = meshGridSizeForDisplay(heights, flatThresholdM, {
+      gridSize: PATCH_SIZE,
+      chunk,
+      underFlatAncestor,
+    });
+    ensurePatchGeometry(patch, gridSize);
+
     const bounds = tileBounds(key);
+    const baseDir = patch.geometry.getAttribute('baseDir') as THREE.BufferAttribute;
+    const skirt = patch.geometry.getAttribute('skirt') as THREE.BufferAttribute;
+    const useSkirt = key.lod > 2 && key.lod < 4;
 
-    for (let iy = 0; iy < PATCH_SIZE; iy++) {
-      for (let ix = 0; ix < PATCH_SIZE; ix++) {
-        const idx = iy * PATCH_SIZE + ix;
-        const { u, v } = sampleGridUv(bounds, ix, iy, PATCH_SIZE);
-        const h = (heights[idx] * heightScale) / 1000;
+    for (let iy = 0; iy < gridSize; iy++) {
+      for (let ix = 0; ix < gridSize; ix++) {
+        const idx = iy * gridSize + ix;
+        const { u, v } = sampleGridUv(bounds, ix, iy, gridSize);
         const dir = faceUvToDirection(key.face, u, v);
-        const r = this.planetRadius + h;
-        const px = dir.x * r;
-        const py = dir.y * r;
-        const pz = dir.z * r;
-        positions.setXYZ(idx, px, py, pz);
-
-        const len = Math.hypot(px, py, pz) || 1;
-        normals.setXYZ(idx, px / len, py / len, pz / len);
-
-        const color = heightToTerrainColor(heights[idx], dir, heightScale);
-        colors.setXYZ(idx, color.r, color.g, color.b);
+        baseDir.setXYZ(idx, dir.x, dir.y, dir.z);
+        const onEdge =
+          useSkirt &&
+          (ix === 0 || ix === gridSize - 1 || iy === 0 || iy === gridSize - 1);
+        skirt.setX(idx, onEdge ? 1 : 0);
       }
     }
 
-    addSkirts(positions, this.skirtDepth, key.lod);
-    positions.needsUpdate = true;
-    normals.needsUpdate = true;
-    colors.needsUpdate = true;
+    if (stitchContext) {
+      const edges = edgesNeedingSnap(key, gridSize, stitchContext.leaves, stitchContext.meshGridSizeById);
+      const neighborByEdge = new Map<TileEdge, NeighborEdgeInfo>();
+      for (const edge of edges) {
+        const neighborId = findAdjacentLeafAlongEdge(key, edge, stitchContext.leaves);
+        if (!neighborId) continue;
+        const neighborHeights = stitchContext.heightsById?.get(neighborId);
+        if (!neighborHeights) continue;
+        const [face, lod, x, y] = neighborId.split('/').map(Number);
+        neighborByEdge.set(edge, {
+          key: { face: face as TileKey['face'], lod, x, y },
+          heights: neighborHeights,
+          gridSize: stitchContext.meshGridSizeById.get(neighborId) ?? MESH_GRID_SIZE,
+        });
+      }
+
+      const fallbackEdges = new Set<TileEdge>();
+      for (const edge of edges) {
+        if (!neighborByEdge.has(edge)) fallbackEdges.add(edge);
+      }
+
+      if (neighborByEdge.size > 0) {
+        snapMeshEdgesToNeighbors(
+          heights,
+          PATCH_SIZE,
+          baseDir.array as Float32Array,
+          gridSize,
+          key,
+          edges,
+          neighborByEdge,
+          this.planetRadius,
+          heightScale,
+        );
+      }
+
+      if (fallbackEdges.size > 0) {
+        snapMeshEdgesToWorldLine(
+          heights,
+          PATCH_SIZE,
+          baseDir.array as Float32Array,
+          gridSize,
+          fallbackEdges,
+          key,
+          this.planetRadius,
+          heightScale,
+        );
+      }
+    }
+    baseDir.needsUpdate = true;
+    skirt.needsUpdate = true;
+
+    if (isTerrainMaterial(material)) {
+      const prevHeight = material.uniforms.heightMap.value as THREE.DataTexture;
+      prevHeight.dispose();
+      material.uniforms.heightMap.value = createHeightTexture(heights, PATCH_SIZE);
+      material.uniforms.planetRadius.value = this.planetRadius;
+      material.uniforms.heightScale.value = heightScale;
+      material.uniforms.skirtDepth.value = useSkirt ? this.skirtDepth : 0;
+
+      if (chunk.osmRoadMask) {
+        replaceMask(material, 'roadMask', createMaskTexture(chunk.osmRoadMask));
+      }
+      if (chunk.osmWaterMask) {
+        replaceMask(material, 'waterMask', createMaskTexture(chunk.osmWaterMask));
+      }
+    }
+
     patch.geometry.computeBoundingSphere();
     patch.mesh.material = material;
     patch.mesh.visible = true;
@@ -110,15 +206,30 @@ export class GeometryPool {
   dispose(): void {
     for (const patch of this.pool) {
       patch.geometry.dispose();
-      (patch.mesh.material as THREE.Material).dispose();
+      const mat = patch.mesh.material;
+      const single = Array.isArray(mat) ? mat[0] : mat;
+      if (isTerrainMaterial(single)) {
+        disposeTerrainMaterial(single);
+      } else if (single instanceof THREE.Material) {
+        single.dispose();
+      }
     }
   }
+}
+
+function ensurePatchGeometry(patch: PatchMesh, gridSize: number): void {
+  if (patch.gridSize === gridSize) return;
+  patch.geometry.dispose();
+  patch.geometry = createPatchGeometry(gridSize);
+  patch.mesh.geometry = patch.geometry;
+  patch.gridSize = gridSize;
 }
 
 function createPatchGeometry(gridSize: number): THREE.BufferGeometry {
   const vertCount = gridSize * gridSize;
   const positions = new Float32Array(vertCount * 3);
-  const normals = new Float32Array(vertCount * 3);
+  const baseDir = new Float32Array(vertCount * 3);
+  const skirt = new Float32Array(vertCount);
   const uvs = new Float32Array(vertCount * 2);
 
   for (let i = 0; i < vertCount; i++) {
@@ -129,7 +240,8 @@ function createPatchGeometry(gridSize: number): THREE.BufferGeometry {
   const indices = buildGridIndices(gridSize);
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geometry.setAttribute('baseDir', new THREE.BufferAttribute(baseDir, 3));
+  geometry.setAttribute('skirt', new THREE.BufferAttribute(skirt, 1));
   geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   return geometry;
@@ -181,6 +293,23 @@ function subsampleHeights(
   return out;
 }
 
+export function createMaskTexture(mask: Uint8Array | null, size = OSM_MASK_SIZE): THREE.DataTexture {
+  const data = mask ?? new Uint8Array(size * size);
+  const tex = new THREE.DataTexture(data, size, size, THREE.RedFormat, THREE.UnsignedByteType);
+  tex.needsUpdate = true;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+
+function replaceMask(material: TerrainMaterial, key: 'roadMask' | 'waterMask', next: THREE.DataTexture): void {
+  const prev = material.uniforms[key].value as THREE.DataTexture;
+  if (prev && prev !== next) prev.dispose();
+  material.uniforms[key].value = next;
+}
+
 function sampleHeightBilinear(
   heights: Float32Array,
   gridSize: number,
@@ -205,45 +334,4 @@ function sampleHeightBilinear(
     h01 * (1 - tx) * ty +
     h11 * tx * ty
   );
-}
-
-function addSkirts(
-  positions: THREE.BufferAttribute,
-  skirtDepth: number,
-  lod: number,
-): void {
-  // Skirts on coarse full-face tiles create bowls; high-LOD regional tiles are uniform LOD — skip both.
-  if (lod <= 2 || lod >= 4) return;
-
-  const n = PATCH_SIZE;
-  const edges: number[][] = [[], [], [], []];
-  for (let i = 0; i < n; i++) {
-    edges[0].push(i);
-    edges[1].push((n - 1) * n + i);
-    edges[2].push(i * n);
-    edges[3].push(i * n + (n - 1));
-  }
-
-  for (const edge of edges) {
-    for (const i of edge) {
-      const x = positions.getX(i);
-      const y = positions.getY(i);
-      const z = positions.getZ(i);
-      const len = Math.hypot(x, y, z) || 1;
-      // Drop edge vertices radially from their displaced height — not to a fixed planetary radius.
-      const scale = Math.max(len - skirtDepth, 0) / len;
-      positions.setXYZ(i, x * scale, y * scale, z * scale);
-    }
-  }
-}
-
-export function createMaskTexture(mask: Uint8Array | null, size = OSM_MASK_SIZE): THREE.DataTexture {
-  const data = mask ?? new Uint8Array(size * size);
-  const tex = new THREE.DataTexture(data, size, size, THREE.RedFormat, THREE.UnsignedByteType);
-  tex.needsUpdate = true;
-  tex.minFilter = THREE.LinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.wrapS = THREE.ClampToEdgeWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  return tex;
 }

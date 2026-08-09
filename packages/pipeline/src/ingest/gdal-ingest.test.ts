@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readHgtBigEndian } from './gdal-ingest.ts';
+import { readHgtBigEndian } from './gdal-ingest.js';
 
 describe('readHgtBigEndian', () => {
   it('reads SRTM big-endian int16 samples', () => {
