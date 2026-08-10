@@ -97,14 +97,22 @@ export class PlanetViewer {
   private fpsFrameCount = 0;
   private fpsAccumMs = 0;
   private displayedFps = 0;
+  private statusAccumMs = 0;
+  private lodUpdateAccumMs = 0;
+  /** True when active leaf set or mesh params require a stitch/geometry rebuild. */
+  private meshNeedsStitch = false;
+  private lastWireframe = false;
+  private readonly lastLodCamPos = new THREE.Vector3();
+  private readonly lastLodCamQuat = new THREE.Quaternion();
   private readonly keyToMaterial = new Map<string, TerrainMaterial>();
   private readonly cacheBaseUrl: string;
 
   constructor(options: PlanetViewerOptions) {
     this.cacheBaseUrl = options.cacheBaseUrl ?? '/cache';
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true });
-    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+    // Cap DPR for fill-rate headroom at high LOD (Detail=1 / dense meshes).
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1));
     this.renderer.setSize(options.container.clientWidth, options.container.clientHeight);
     options.container.appendChild(this.renderer.domElement);
 
@@ -294,29 +302,42 @@ export class PlanetViewer {
   }
 
   applyEditorState(): void {
+    this.syncActiveMaterials();
+    this.meshNeedsStitch = true;
+    this.refreshActivePatchGeometry();
+  }
+
+  /** Push editor shading flags to active materials (not every frame). */
+  private syncActiveMaterials(): void {
     const opts = {
       showRoads: this.editorState.showRoads,
       showWater: this.editorState.showWater,
       heightScale: this.editorState.heightScale,
       planetRadius: this.scenePlanetRadius,
       skirtDepth: toScene(this.editorState.skirtDepth),
+      wireframeTint: this.editorState.showWireframe,
     };
-    for (const mat of this.keyToMaterial.values()) {
-      updateTerrainMaterial(mat, opts);
+    const maxLod = this.manifest?.maxLod ?? 0;
+    for (const [id, mat] of this.keyToMaterial) {
+      const [, lod] = id.split('/').map(Number);
+      mat.wireframe = this.editorState.showWireframe;
+      updateTerrainMaterial(mat, {
+        ...opts,
+        lodColor: lodLevelColor(lod, maxLod),
+      });
     }
     updateTerrainMaterial(this.terrainMaterial, opts);
-    if (isTerrainMaterial(meshMaterial(this.fallbackGlobe))) {
-      updateTerrainMaterial(meshMaterial(this.fallbackGlobe), opts);
+    const fallbackMat = meshMaterial(this.fallbackGlobe);
+    if (isTerrainMaterial(fallbackMat)) {
+      updateTerrainMaterial(fallbackMat, opts);
     }
-    this.refreshActivePatchGeometry();
+    this.lastWireframe = this.editorState.showWireframe;
   }
 
   private refreshActivePatchGeometry(): void {
     if (!this.quadtree) return;
-    for (const [id, slot] of this.activeSlots) {
-      this.updateActivePatch(id, slot);
-    }
     this.refreshEdgeStitch();
+    this.meshNeedsStitch = false;
   }
 
   /** Re-upload height maps with edge snapping once all neighbor grid sizes are known. */
@@ -428,6 +449,7 @@ export class PlanetViewer {
     this.attachChunkToPatch(patch, displayKey, chunk, sourceKey, material);
     this.activeSlots.set(id, patch.slot);
     this.fallbackGlobe.visible = false;
+    this.meshNeedsStitch = true;
   }
 
   private attachChunkToPatch(
@@ -452,9 +474,12 @@ export class PlanetViewer {
 
   private syncActiveMeshes(): void {
     if (!this.quadtree) return;
+    let topologyChanged = false;
+
     for (const id of [...this.activeSlots.keys()]) {
       if (!this.quadtree.desiredLeaves.has(id)) {
         this.onTileEvicted(parseTileKeyFromString(id));
+        topologyChanged = true;
       }
     }
 
@@ -477,6 +502,7 @@ export class PlanetViewer {
           lod: displayKey.lod,
           maxLod: this.manifest?.maxLod ?? displayKey.lod,
         });
+        material.wireframe = this.editorState.showWireframe;
         if (chunk.osmRoadMask) {
           updateTerrainMaterial(material, { roadMask: createMaskTexture(chunk.osmRoadMask) });
         }
@@ -489,10 +515,15 @@ export class PlanetViewer {
       const sourceKey = this.quadtree.getSourceKey(displayKey);
       this.attachChunkToPatch(patch, displayKey, chunk, sourceKey, material);
       this.activeSlots.set(id, patch.slot);
+      topologyChanged = true;
     }
 
     this.fallbackGlobe.visible = this.activeSlots.size === 0;
-    this.refreshEdgeStitch();
+
+    if (topologyChanged || this.meshNeedsStitch) {
+      this.refreshEdgeStitch();
+      this.meshNeedsStitch = false;
+    }
   }
 
   private onTileEvicted(key: TileKey): void {
@@ -519,36 +550,30 @@ export class PlanetViewer {
       this.quadtree.config.flatCompression = this.editorState.flatCompression;
       this.quadtree.config.flatThresholdM = this.editorState.flatThresholdM;
       this.quadtree.config.restrictedQuadtree = this.editorState.restrictedQuadtree;
-      this.quadtree.update(this.camera, this.renderer.domElement.clientHeight);
-      this.syncActiveMeshes();
+
+      // LOD traverse is expensive at Detail=1; skip when the camera is effectively still.
+      this.lodUpdateAccumMs += performance.now() - this.lastFrameTime;
+      const camMoved =
+        this.camera.position.distanceToSquared(this.lastLodCamPos) > 1e-6 ||
+        1 - Math.abs(this.camera.quaternion.dot(this.lastLodCamQuat)) > 1e-8;
+      if (camMoved || this.meshNeedsStitch || this.lodUpdateAccumMs >= 50) {
+        this.lodUpdateAccumMs = 0;
+        this.lastLodCamPos.copy(this.camera.position);
+        this.lastLodCamQuat.copy(this.camera.quaternion);
+        this.quadtree.update(this.camera, this.renderer.domElement.clientHeight);
+        this.syncActiveMeshes();
+      }
       this.updateDebugOverlay();
     }
 
-    for (const patch of this.geometryPool.pool) {
-      const mat = meshMaterial(patch.mesh);
-      if (isTerrainMaterial(mat)) {
-        mat.wireframe = this.editorState.showWireframe;
-        const maxLod = this.manifest?.maxLod ?? 0;
-        const lod = patch.key?.lod ?? 0;
-        updateTerrainMaterial(mat, {
-          showRoads: this.editorState.showRoads,
-          showWater: this.editorState.showWater,
-          heightScale: this.editorState.heightScale,
-          skirtDepth: toScene(this.editorState.skirtDepth),
-          planetRadius: this.scenePlanetRadius,
-          wireframeTint: this.editorState.showWireframe,
-          lodColor: lodLevelColor(lod, maxLod),
-        });
-      }
-      patch.mesh.visible = this.editorState.showDem && patch.key !== null;
+    if (this.editorState.showWireframe !== this.lastWireframe) {
+      this.syncActiveMaterials();
     }
 
-    const fallbackMat = meshMaterial(this.fallbackGlobe);
-    if (isTerrainMaterial(fallbackMat)) {
-      updateTerrainMaterial(fallbackMat, {
-        showRoads: this.editorState.showRoads,
-        showWater: this.editorState.showWater,
-      });
+    const showDem = this.editorState.showDem;
+    for (const slot of this.activeSlots.values()) {
+      const patch = this.geometryPool.pool[slot];
+      if (patch) patch.mesh.visible = showDem && patch.key !== null;
     }
 
     this.renderer.info.reset();
@@ -559,28 +584,46 @@ export class PlanetViewer {
     this.lastFrameTime = now;
     this.fpsFrameCount++;
     this.fpsAccumMs += dt;
+    this.statusAccumMs += dt;
     if (this.fpsAccumMs >= 500) {
       this.displayedFps = (this.fpsFrameCount / this.fpsAccumMs) * 1000;
       this.fpsFrameCount = 0;
       this.fpsAccumMs = 0;
     }
 
-    const status = worldToLatLonAlt(
-      {
-        x: this.camera.position.x * SCENE_SCALE,
-        y: this.camera.position.y * SCENE_SCALE,
-        z: this.camera.position.z * SCENE_SCALE,
-      },
-      this.manifest?.planetRadius,
-    );
-    const lodStats = this.quadtree?.getLodStats();
-    this.onStatusUpdate?.(status.lat, status.lon, status.alt, lodStats, {
-      fps: this.displayedFps,
-      renderedTriangles: this.renderer.info.render.triangles,
-    });
+    // Status DOM updates are relatively expensive; keep ~10 Hz.
+    if (this.statusAccumMs >= 100) {
+      this.statusAccumMs = 0;
+      const status = worldToLatLonAlt(
+        {
+          x: this.camera.position.x * SCENE_SCALE,
+          y: this.camera.position.y * SCENE_SCALE,
+          z: this.camera.position.z * SCENE_SCALE,
+        },
+        this.manifest?.planetRadius,
+      );
+      const lodStats = this.quadtree?.getLodStats();
+      this.onStatusUpdate?.(status.lat, status.lon, status.alt, lodStats, {
+        fps: this.displayedFps,
+        renderedTriangles: this.renderer.info.render.triangles,
+      });
+    }
   };
 
   private updateDebugOverlay(): void {
+    if (!this.editorState.showQuadtree) {
+      if (this.debugGroup.children.length === 0) return;
+      while (this.debugGroup.children.length) {
+        const child = this.debugGroup.children[0];
+        this.debugGroup.remove(child);
+        if (child instanceof THREE.LineSegments) {
+          child.geometry.dispose();
+          (child.material as THREE.Material).dispose();
+        }
+      }
+      return;
+    }
+
     while (this.debugGroup.children.length) {
       const child = this.debugGroup.children[0];
       this.debugGroup.remove(child);
@@ -589,7 +632,7 @@ export class PlanetViewer {
         (child.material as THREE.Material).dispose();
       }
     }
-    if (!this.editorState.showQuadtree || !this.quadtree || !this.manifest) return;
+    if (!this.quadtree || !this.manifest) return;
 
     const leaves = this.quadtree.getVisibleLeaves();
     const maxLod = this.manifest.maxLod;

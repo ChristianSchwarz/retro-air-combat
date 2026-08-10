@@ -62,6 +62,10 @@ export class QuadtreeManager {
   private readonly mustSplitTiles = new Set<string>();
   private lastFlatThreshold = NaN;
   private lastFlatCompression = false;
+  private readonly frustum = new THREE.Frustum();
+  private readonly projView = new THREE.Matrix4();
+  private readonly _toCamera = new THREE.Vector3();
+  private readonly _toNode = new THREE.Vector3();
 
   onTileLoaded?: (displayKey: TileKey, chunk: DecodedChunk, sourceKey: TileKey) => void;
   onTileEvicted?: (key: TileKey) => void;
@@ -141,15 +145,11 @@ export class QuadtreeManager {
 
     this.desiredLeaves.clear();
 
-    const frustum = new THREE.Frustum();
-    const projView = new THREE.Matrix4().multiplyMatrices(
-      camera.projectionMatrix,
-      camera.matrixWorldInverse,
-    );
-    frustum.setFromProjectionMatrix(projView);
+    this.projView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this.frustum.setFromProjectionMatrix(this.projView);
 
     for (const root of this.roots) {
-      this.traverse(root, camera, viewportHeight, frustum);
+      this.traverse(root, camera, viewportHeight, this.frustum);
     }
 
     if (this.config.restrictedQuadtree) {
@@ -284,10 +284,9 @@ export class QuadtreeManager {
   }
 
   private horizonCull(node: QuadtreeNode, camera: THREE.Camera): boolean {
-    const planetCenter = new THREE.Vector3(0, 0, 0);
-    const toCamera = camera.position.clone().sub(planetCenter).normalize();
-    const toNode = node.center.clone().sub(planetCenter).normalize();
-    return toCamera.dot(toNode) < -0.05;
+    this._toCamera.copy(camera.position).normalize();
+    this._toNode.copy(node.center).normalize();
+    return this._toCamera.dot(this._toNode) < -0.05;
   }
 
   private collectLeaves(node: QuadtreeNode, out: QuadtreeNode[]): void {

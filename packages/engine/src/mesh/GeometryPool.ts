@@ -47,7 +47,7 @@ export class GeometryPool {
       const geometry = createPatchGeometry(MESH_GRID_SIZE);
       const material = createTerrainMaterial({ planetRadius });
       const mesh = new THREE.Mesh(geometry, material);
-      mesh.frustumCulled = false;
+      mesh.frustumCulled = true;
       mesh.visible = false;
       this.pool.push({ mesh, geometry, key: null, slot: i, gridSize: MESH_GRID_SIZE });
     }
@@ -183,23 +183,24 @@ export class GeometryPool {
     skirt.needsUpdate = true;
 
     if (isTerrainMaterial(material)) {
-      const prevHeight = material.uniforms.heightMap.value as THREE.DataTexture;
-      prevHeight.dispose();
-      material.uniforms.heightMap.value = createHeightTexture(heights, PATCH_SIZE);
+      uploadHeightTexture(material, heights, PATCH_SIZE);
       material.uniforms.planetRadius.value = this.planetRadius;
       material.uniforms.heightScale.value = heightScale;
       material.uniforms.skirtDepth.value = useSkirt ? this.skirtDepth : 0;
-
-      if (chunk.osmRoadMask) {
-        replaceMask(material, 'roadMask', createMaskTexture(chunk.osmRoadMask));
-      }
-      if (chunk.osmWaterMask) {
-        replaceMask(material, 'waterMask', createMaskTexture(chunk.osmWaterMask));
-      }
     }
 
-    patch.geometry.computeBoundingSphere();
+    // Positions are displaced in the shader from baseDir; build bounds from that.
+    setPatchBoundingSphere(
+      patch.geometry,
+      baseDir.array as Float32Array,
+      heights,
+      gridSize,
+      PATCH_SIZE,
+      this.planetRadius,
+      heightScale,
+    );
     patch.mesh.material = material;
+    patch.mesh.renderOrder = key.lod;
     patch.mesh.visible = true;
   }
 
@@ -257,12 +258,13 @@ function buildGridIndices(gridSize: number): Uint32Array {
       const i1 = i0 + 1;
       const i2 = i0 + gridSize;
       const i3 = i2 + 1;
+      // CCW when viewed from outside the sphere (required for FrontSide culling).
       indices[idx++] = i0;
-      indices[idx++] = i2;
-      indices[idx++] = i1;
       indices[idx++] = i1;
       indices[idx++] = i2;
+      indices[idx++] = i1;
       indices[idx++] = i3;
+      indices[idx++] = i2;
     }
   }
   return indices;
@@ -304,10 +306,72 @@ export function createMaskTexture(mask: Uint8Array | null, size = OSM_MASK_SIZE)
   return tex;
 }
 
-function replaceMask(material: TerrainMaterial, key: 'roadMask' | 'waterMask', next: THREE.DataTexture): void {
-  const prev = material.uniforms[key].value as THREE.DataTexture;
-  if (prev && prev !== next) prev.dispose();
-  material.uniforms[key].value = next;
+/** Rewrite height DataTexture in place when size matches (avoids GPU alloc churn). */
+function uploadHeightTexture(
+  material: TerrainMaterial,
+  heights: Float32Array,
+  size: number,
+): void {
+  const prev = material.uniforms.heightMap.value as THREE.DataTexture | null;
+  const data = prev?.image?.data as Float32Array | undefined;
+  if (prev && prev.image?.width === size && prev.image?.height === size && data?.length === heights.length) {
+    data.set(heights);
+    prev.needsUpdate = true;
+    return;
+  }
+  prev?.dispose();
+  material.uniforms.heightMap.value = createHeightTexture(heights, size);
+}
+
+/**
+ * Frustum bounds for GPU-displaced patches. `position` is unused (all zeros);
+ * world points are baseDir * (planetRadius + heightKm).
+ */
+function setPatchBoundingSphere(
+  geometry: THREE.BufferGeometry,
+  baseDir: Float32Array,
+  heights: Float32Array,
+  gridSize: number,
+  heightSize: number,
+  planetRadiusKm: number,
+  heightScale: number,
+): void {
+  const gLast = Math.max(1, gridSize - 1);
+  const hLast = heightSize - 1;
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+
+  for (let iy = 0; iy < gridSize; iy++) {
+    for (let ix = 0; ix < gridSize; ix++) {
+      const idx = iy * gridSize + ix;
+      const tx = Math.round((ix / gLast) * hLast);
+      const ty = Math.round((iy / gLast) * hLast);
+      const hM = heights[ty * heightSize + tx] * heightScale;
+      const r = planetRadiusKm + hM / 1000;
+      const x = baseDir[idx * 3] * r;
+      const y = baseDir[idx * 3 + 1] * r;
+      const z = baseDir[idx * 3 + 2] * r;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      minZ = Math.min(minZ, z);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+      maxZ = Math.max(maxZ, z);
+    }
+  }
+
+  const cx = (minX + maxX) * 0.5;
+  const cy = (minY + maxY) * 0.5;
+  const cz = (minZ + maxZ) * 0.5;
+  const sphere = geometry.boundingSphere ?? new THREE.Sphere();
+  sphere.center.set(cx, cy, cz);
+  // AABB half-diagonal + pad for skirts / grazing frustum tests.
+  sphere.radius = Math.hypot(maxX - cx, maxY - cy, maxZ - cz) * 1.05 + 0.5;
+  geometry.boundingSphere = sphere;
 }
 
 function sampleHeightBilinear(

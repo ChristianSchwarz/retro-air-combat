@@ -132,23 +132,22 @@ layers.add(viewer.editorState, 'showRoads').name('Roads').onChange(() => viewer.
 layers.add(viewer.editorState, 'showWater').name('Water').onChange(() => viewer.applyEditorState());
 
 const lod = gui.addFolder('LOD Debug');
-lod.add(viewer.editorState, 'sseThreshold', 0.5, 16, 0.5).name('LOD Detail');
-lod.add(viewer.editorState, 'flatCompression').name('Merge Flat Areas');
 lod
-  .add(viewer.editorState, 'flatThresholdM', 50, 5000, 50)
+  .add(viewer.editorState, 'sseThreshold', 0.5, 16, 0.5)
+  .name('LOD Detail')
+  .onChange(() => viewer.applyEditorState());
+lod.add(viewer.editorState, 'flatCompression').name('Merge Flat Areas').onChange(() => viewer.applyEditorState());
+lod
+  .add(viewer.editorState, 'flatThresholdM', 25, 5000, 25)
   .name('Planar Error (m)')
   .onChange(() => viewer.applyEditorState());
-lod.add(viewer.editorState, 'restrictedQuadtree').name('Restricted Quadtree');
-lod.add(viewer.editorState, 'skirtDepth', 0, 2000, 50).name('Skirt Depth');
-lod.add(viewer.editorState, 'showWireframe').name('Wireframe (LOD colors)');
+lod.add(viewer.editorState, 'restrictedQuadtree').name('Restricted Quadtree').onChange(() => viewer.applyEditorState());
+lod.add(viewer.editorState, 'skirtDepth', 0, 2000, 50).name('Skirt Depth').onChange(() => viewer.applyEditorState());
+lod.add(viewer.editorState, 'showWireframe').name('Wireframe (LOD colors)').onChange(() => viewer.applyEditorState());
 lod.add(viewer.editorState, 'showQuadtree').name('Show LOD (color = detail)');
 
 const shading = gui.addFolder('Shading');
 shading.add(viewer.editorState, 'heightScale', 0.1, 8, 0.1).name('Height Scale').onChange(() => viewer.applyEditorState());
-shading
-  .add(viewer.editorState, 'atmosphereStrength', 0, 1, 0.05)
-  .name('Atmosphere')
-  .onChange(() => viewer.applyEditorState());
 
 function currentBounds(): RegionBounds {
   return {

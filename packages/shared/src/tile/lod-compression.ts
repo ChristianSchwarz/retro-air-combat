@@ -139,30 +139,81 @@ export function tilesShareEdge(a: TileKey, b: TileKey, edge: TileEdge): boolean 
   }
 }
 
+/** Same-LOD neighbor across `edge`, or null at the face boundary. */
+function sameLodNeighbor(key: TileKey, edge: TileEdge): TileKey | null {
+  const n = 1 << key.lod;
+  let x = key.x;
+  let y = key.y;
+  switch (edge) {
+    case 'east':
+      x += 1;
+      break;
+    case 'west':
+      x -= 1;
+      break;
+    case 'north':
+      y += 1;
+      break;
+    case 'south':
+      y -= 1;
+      break;
+  }
+  if (x < 0 || y < 0 || x >= n || y >= n) return null;
+  return { face: key.face, lod: key.lod, x, y };
+}
+
+/**
+ * For each tile cell (including ancestors of leaves), the finest leaf LOD covered by that cell.
+ * Built in O(leaves × lod); lookups are O(1).
+ */
+function buildFinestLodIndex(leaves: ReadonlySet<string>): Map<string, number> {
+  const finest = new Map<string, number>();
+  for (const id of leaves) {
+    const key = parseTileKeyFromString(id);
+    for (let lod = key.lod; lod >= 0; lod--) {
+      const ancId = tileKeyString(ancestorTileKey(key, lod));
+      const prev = finest.get(ancId);
+      if (prev === undefined || key.lod > prev) finest.set(ancId, key.lod);
+    }
+  }
+  return finest;
+}
+
 /** Finest adjacent leaf LOD along an edge, or null if no adjacent leaf shares that edge. */
 export function maxAdjacentLeafLodAlongEdge(
   key: TileKey,
   edge: TileEdge,
   leaves: ReadonlySet<string>,
+  finestIndex?: ReadonlyMap<string, number>,
 ): number | null {
+  const neighbor = sameLodNeighbor(key, edge);
+  if (!neighbor) return null;
+
+  if (finestIndex) {
+    return finestIndex.get(tileKeyString(neighbor)) ?? null;
+  }
+
+  // Fallback without index (tests / one-off queries).
   const selfId = tileKeyString(key);
   let maxLod: number | null = null;
-
   for (const id of leaves) {
     if (id === selfId) continue;
     const other = parseTileKeyFromString(id);
     if (!tilesShareEdge(key, other, edge)) continue;
     maxLod = maxLod === null ? other.lod : Math.max(maxLod, other.lod);
   }
-
   return maxLod;
 }
 
 /** True when a leaf is more than one LOD level coarser than an edge neighbor (T-junction risk). */
-export function needsRestrictedSplit(key: TileKey, leaves: ReadonlySet<string>): boolean {
+export function needsRestrictedSplit(
+  key: TileKey,
+  leaves: ReadonlySet<string>,
+  finestIndex?: ReadonlyMap<string, number>,
+): boolean {
   const edges: TileEdge[] = ['east', 'west', 'north', 'south'];
   for (const edge of edges) {
-    const neighborLod = maxAdjacentLeafLodAlongEdge(key, edge, leaves);
+    const neighborLod = maxAdjacentLeafLodAlongEdge(key, edge, leaves, finestIndex);
     if (neighborLod !== null && neighborLod - key.lod > 1) return true;
   }
   return false;
@@ -178,12 +229,13 @@ export function enforceRestrictedQuadtree(leaves: Set<string>, maxLod: number): 
 
   while (changed && guard++ < maxLod + 4) {
     changed = false;
+    const finestIndex = buildFinestLodIndex(leaves);
     const toSplit: TileKey[] = [];
 
     for (const id of leaves) {
       const key = parseTileKeyFromString(id);
       if (key.lod >= maxLod) continue;
-      if (needsRestrictedSplit(key, leaves)) toSplit.push(key);
+      if (needsRestrictedSplit(key, leaves, finestIndex)) toSplit.push(key);
     }
 
     for (const key of toSplit) {
