@@ -42,5 +42,32 @@ describe('chunk format', () => {
     expect(decoded.heights[0]).toBeCloseTo(heights[0], 4);
     expect(decoded.normals[0]).toBe(normals[0]);
     expect(decoded.roughness[10]).toBe(roughness[10]);
+    expect(decoded.coastPolylines).toEqual([]);
+  });
+
+  it('round-trips coastline polylines', () => {
+    const heights = new Float32Array(PATCH_SIZE * PATCH_SIZE);
+    const normals = computeNormals(heights, PATCH_SIZE);
+    const roughness = computeRoughness(heights, PATCH_SIZE);
+    const key = { face: CubeFace.PosZ, lod: 3, x: 2, y: 1 };
+    const coastPolylines = [
+      {
+        kind: 'coastline' as const,
+        points: new Float32Array([0, 0.25, 0.5, 0.5, 1, 0.75]),
+      },
+      {
+        kind: 'waterRing' as const,
+        points: new Float32Array([0.2, 0.2, 0.8, 0.2, 0.8, 0.8, 0.2, 0.8, 0.2, 0.2]),
+      },
+    ];
+    const decoded = decodeChunk(
+      encodeChunk({ key, heights, normals, roughness, coastPolylines }),
+    );
+    expect(decoded.coastPolylines).toHaveLength(2);
+    expect(decoded.coastPolylines[0].kind).toBe('coastline');
+    expect(decoded.coastPolylines[0].points.length).toBe(6);
+    expect(decoded.coastPolylines[0].points[2]).toBeCloseTo(0.5, 5);
+    expect(decoded.coastPolylines[1].kind).toBe('waterRing');
+    expect(decoded.coastPolylines[1].points[0]).toBeCloseTo(0.2, 5);
   });
 });

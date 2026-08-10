@@ -20,6 +20,7 @@ import { buildPyramid } from '../ingest/tile-pyramid.js';
 import { fetchRegionDem } from './srtm-fetch.js';
 import { fetchRegionOsm } from './overpass-fetch.js';
 import { parseOsmPbf } from '../osm/osm-parser.js';
+import { extractCoastPolylines } from '../osm/coast-vectors.js';
 import { rasterizeRoadMask, rasterizeWaterMask } from '../osm/osm-rasterizer.js';
 import { OsmData } from '../osm/osm-parser.js';
 
@@ -126,6 +127,7 @@ export async function importRegion(options: RegionImportOptions): Promise<{
                 const chunk = decodeChunk(buf);
                 const roadMask = rasterizeRoadMask(key, osm);
                 const waterMask = rasterizeWaterMask(key, osm);
+                const coastPolylines = extractCoastPolylines(key, osm);
                 await writeFile(
                   path,
                   encodeChunk({
@@ -135,6 +137,7 @@ export async function importRegion(options: RegionImportOptions): Promise<{
                     roughness: chunk.roughness,
                     osmRoadMask: roadMask,
                     osmWaterMask: waterMask,
+                    coastPolylines,
                   }),
                 );
                 updated++;
