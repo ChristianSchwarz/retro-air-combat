@@ -22,8 +22,10 @@ import {
   createTerrainMaterial,
   disposeTerrainMaterial,
   isTerrainMaterial,
+  shadeWithSun,
   type TerrainMaterial,
 } from '../shaders/TerrainMaterial.js';
+import { elevationBandColor } from '../shaders/elevation-palette.js';
 
 export interface PatchMesh {
   mesh: THREE.Mesh;
@@ -114,20 +116,23 @@ export class GeometryPool {
     ensurePatchGeometry(patch, gridSize);
 
     const bounds = tileBounds(key);
-    const baseDir = patch.geometry.getAttribute('baseDir') as THREE.BufferAttribute;
-    const skirt = patch.geometry.getAttribute('skirt') as THREE.BufferAttribute;
     const useSkirt = key.lod > 2 && key.lod < 4;
+    const vertCount = gridSize * gridSize;
+    const gridBaseDir = new Float32Array(vertCount * 3);
+    const gridSkirt = new Float32Array(vertCount);
 
     for (let iy = 0; iy < gridSize; iy++) {
       for (let ix = 0; ix < gridSize; ix++) {
         const idx = iy * gridSize + ix;
         const { u, v } = sampleGridUv(bounds, ix, iy, gridSize);
         const dir = faceUvToDirection(key.face, u, v);
-        baseDir.setXYZ(idx, dir.x, dir.y, dir.z);
+        gridBaseDir[idx * 3] = dir.x;
+        gridBaseDir[idx * 3 + 1] = dir.y;
+        gridBaseDir[idx * 3 + 2] = dir.z;
         const onEdge =
           useSkirt &&
           (ix === 0 || ix === gridSize - 1 || iy === 0 || iy === gridSize - 1);
-        skirt.setX(idx, onEdge ? 1 : 0);
+        gridSkirt[idx] = onEdge ? 1 : 0;
       }
     }
 
@@ -156,7 +161,7 @@ export class GeometryPool {
         snapMeshEdgesToNeighbors(
           heights,
           PATCH_SIZE,
-          baseDir.array as Float32Array,
+          gridBaseDir,
           gridSize,
           key,
           edges,
@@ -170,7 +175,7 @@ export class GeometryPool {
         snapMeshEdgesToWorldLine(
           heights,
           PATCH_SIZE,
-          baseDir.array as Float32Array,
+          gridBaseDir,
           gridSize,
           fallbackEdges,
           key,
@@ -179,8 +184,17 @@ export class GeometryPool {
         );
       }
     }
-    baseDir.needsUpdate = true;
-    skirt.needsUpdate = true;
+
+    fillFlatShadedGeometry(
+      patch.geometry,
+      gridBaseDir,
+      gridSkirt,
+      heights,
+      gridSize,
+      PATCH_SIZE,
+      this.planetRadius,
+      heightScale,
+    );
 
     if (isTerrainMaterial(material)) {
       uploadHeightTexture(material, heights, PATCH_SIZE);
@@ -189,10 +203,9 @@ export class GeometryPool {
       material.uniforms.skirtDepth.value = useSkirt ? this.skirtDepth : 0;
     }
 
-    // Positions are displaced in the shader from baseDir; build bounds from that.
     setPatchBoundingSphere(
       patch.geometry,
-      baseDir.array as Float32Array,
+      gridBaseDir,
       heights,
       gridSize,
       PATCH_SIZE,
@@ -219,7 +232,9 @@ export class GeometryPool {
 }
 
 function ensurePatchGeometry(patch: PatchMesh, gridSize: number): void {
-  if (patch.gridSize === gridSize) return;
+  const hasFlatLayout =
+    patch.geometry.getAttribute('faceColor') != null && patch.geometry.getIndex() == null;
+  if (patch.gridSize === gridSize && hasFlatLayout) return;
   patch.geometry.dispose();
   patch.geometry = createPatchGeometry(gridSize);
   patch.mesh.geometry = patch.geometry;
@@ -227,47 +242,104 @@ function ensurePatchGeometry(patch: PatchMesh, gridSize: number): void {
 }
 
 function createPatchGeometry(gridSize: number): THREE.BufferGeometry {
-  const vertCount = gridSize * gridSize;
-  const positions = new Float32Array(vertCount * 3);
-  const baseDir = new Float32Array(vertCount * 3);
-  const skirt = new Float32Array(vertCount);
-  const uvs = new Float32Array(vertCount * 2);
-
-  for (let i = 0; i < vertCount; i++) {
-    uvs[i * 2] = (i % gridSize) / (gridSize - 1);
-    uvs[i * 2 + 1] = Math.floor(i / gridSize) / (gridSize - 1);
-  }
-
-  const indices = buildGridIndices(gridSize);
+  const cells = Math.max(1, gridSize - 1);
+  // Non-indexed: 2 tris × 3 verts per cell so each face can own a solid color.
+  const vertCount = cells * cells * 6;
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute('baseDir', new THREE.BufferAttribute(baseDir, 3));
-  geometry.setAttribute('skirt', new THREE.BufferAttribute(skirt, 1));
-  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3));
+  geometry.setAttribute('baseDir', new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3));
+  geometry.setAttribute('skirt', new THREE.BufferAttribute(new Float32Array(vertCount), 1));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vertCount * 2), 2));
+  geometry.setAttribute('faceColor', new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3));
   return geometry;
 }
 
-function buildGridIndices(gridSize: number): Uint32Array {
+/**
+ * Expand the grid into non-indexed triangles with identical faceColor on all 3 verts
+ * (true flat fill + face sun, no interpolated color transitions).
+ */
+function fillFlatShadedGeometry(
+  geometry: THREE.BufferGeometry,
+  gridBaseDir: Float32Array,
+  gridSkirt: Float32Array,
+  heights: Float32Array,
+  gridSize: number,
+  heightSize: number,
+  planetRadiusKm: number,
+  heightScale: number,
+): void {
+  const baseDir = geometry.getAttribute('baseDir') as THREE.BufferAttribute;
+  const skirt = geometry.getAttribute('skirt') as THREE.BufferAttribute;
+  const uv = geometry.getAttribute('uv') as THREE.BufferAttribute;
+  const faceColor = geometry.getAttribute('faceColor') as THREE.BufferAttribute;
+  const gLast = Math.max(1, gridSize - 1);
+  const hLast = heightSize - 1;
+  const tmpN = new THREE.Vector3();
+  const tmpA = new THREE.Vector3();
+  const tmpB = new THREE.Vector3();
+  const tmpC = new THREE.Vector3();
+  let o = 0;
+
+  const heightAt = (ix: number, iy: number): number => {
+    const tx = Math.round((ix / gLast) * hLast);
+    const ty = Math.round((iy / gLast) * hLast);
+    return heights[ty * heightSize + tx] * heightScale;
+  };
+
+  const worldAt = (ix: number, iy: number, out: THREE.Vector3): void => {
+    const idx = iy * gridSize + ix;
+    const hM = heightAt(ix, iy);
+    const r = planetRadiusKm + hM / 1000;
+    out.set(gridBaseDir[idx * 3] * r, gridBaseDir[idx * 3 + 1] * r, gridBaseDir[idx * 3 + 2] * r);
+  };
+
+  const writeVert = (ix: number, iy: number, cr: number, cg: number, cb: number): void => {
+    const idx = iy * gridSize + ix;
+    baseDir.setXYZ(o, gridBaseDir[idx * 3], gridBaseDir[idx * 3 + 1], gridBaseDir[idx * 3 + 2]);
+    skirt.setX(o, gridSkirt[idx]);
+    uv.setXY(o, ix / gLast, iy / gLast);
+    faceColor.setXYZ(o, cr, cg, cb);
+    o++;
+  };
+
+  const emitTri = (ax: number, ay: number, bx: number, by: number, cx: number, cy: number): void => {
+    worldAt(ax, ay, tmpA);
+    worldAt(bx, by, tmpB);
+    worldAt(cx, cy, tmpC);
+    const e1x = tmpB.x - tmpA.x;
+    const e1y = tmpB.y - tmpA.y;
+    const e1z = tmpB.z - tmpA.z;
+    const e2x = tmpC.x - tmpA.x;
+    const e2y = tmpC.y - tmpA.y;
+    const e2z = tmpC.z - tmpA.z;
+    tmpN.set(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x);
+    // Face outward (away from planet center).
+    const cxw = (tmpA.x + tmpB.x + tmpC.x) / 3;
+    const cyw = (tmpA.y + tmpB.y + tmpC.y) / 3;
+    const czw = (tmpA.z + tmpB.z + tmpC.z) / 3;
+    if (tmpN.x * cxw + tmpN.y * cyw + tmpN.z * czw < 0) tmpN.negate();
+
+    const faceH = (heightAt(ax, ay) + heightAt(bx, by) + heightAt(cx, cy)) / 3;
+    const lit = shadeWithSun(elevationBandColor(faceH), tmpN);
+    writeVert(ax, ay, lit.r, lit.g, lit.b);
+    writeVert(bx, by, lit.r, lit.g, lit.b);
+    writeVert(cx, cy, lit.r, lit.g, lit.b);
+  };
+
   const cells = gridSize - 1;
-  const indices = new Uint32Array(cells * cells * 6);
-  let idx = 0;
   for (let y = 0; y < cells; y++) {
     for (let x = 0; x < cells; x++) {
-      const i0 = y * gridSize + x;
-      const i1 = i0 + 1;
-      const i2 = i0 + gridSize;
-      const i3 = i2 + 1;
-      // CCW when viewed from outside the sphere (required for FrontSide culling).
-      indices[idx++] = i0;
-      indices[idx++] = i1;
-      indices[idx++] = i2;
-      indices[idx++] = i1;
-      indices[idx++] = i3;
-      indices[idx++] = i2;
+      // CCW from outside.
+      emitTri(x, y, x + 1, y, x, y + 1);
+      emitTri(x + 1, y, x + 1, y + 1, x, y + 1);
     }
   }
-  return indices;
+
+  baseDir.needsUpdate = true;
+  skirt.needsUpdate = true;
+  uv.needsUpdate = true;
+  faceColor.needsUpdate = true;
+  geometry.computeBoundingSphere();
 }
 
 function subsampleHeights(

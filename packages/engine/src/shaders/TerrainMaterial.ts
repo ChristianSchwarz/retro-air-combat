@@ -1,16 +1,21 @@
 import * as THREE from 'three';
-import { ELEVATION_BAND_GLSL, elevationBandColor } from './elevation-palette.js';
+import { elevationBandColor } from './elevation-palette.js';
 
 export type TerrainMaterial = THREE.ShaderMaterial;
 
 /** Fixed world-space sun at ~14:00 local time (SSW, ~50° elevation at mid-latitudes). */
 export const SUN_DIRECTION_14H = new THREE.Vector3(-0.32, 0.77, -0.56).normalize();
 
-const AMBIENT = 0.18;
+export const AMBIENT = 0.18;
 
+/**
+ * Solid fill: pre-lit flat faceColor (same on all 3 verts of a triangle).
+ * No Gouraud blend, no GLSL3 flat, no screen derivatives.
+ */
 const vertexShader = /* glsl */ `
 attribute vec3 baseDir;
 attribute float skirt;
+attribute vec3 faceColor;
 
 uniform sampler2D heightMap;
 uniform float planetRadius;
@@ -18,26 +23,15 @@ uniform float heightScale;
 uniform float skirtDepth;
 uniform bool wireframeTint;
 uniform vec3 lodColor;
-uniform vec3 sunDirection;
 
 varying vec3 vColor;
-
-${ELEVATION_BAND_GLSL}
-
-vec3 shadeVertex(vec3 albedo, vec3 normal) {
-  vec3 sun = normalize(sunDirection);
-  float diff = max(dot(normal, sun), 0.0);
-  return albedo * (${AMBIENT.toFixed(2)} + diff * ${(1 - AMBIENT).toFixed(2)});
-}
 
 void main() {
   float hM = texture2D(heightMap, uv).r * heightScale;
   float hKm = hM / 1000.0;
   float radial = planetRadius + hKm - skirt * skirtDepth;
   vec3 displaced = baseDir * radial;
-  vec3 normal = normalize(baseDir);
-  vec3 albedo = wireframeTint ? lodColor : elevationBandColor(hM);
-  vColor = shadeVertex(albedo, normal);
+  vColor = wireframeTint ? lodColor : faceColor;
   gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
 }
 `;
@@ -56,6 +50,14 @@ const PLACEHOLDER_HEIGHT = new Float32Array([0]);
 export function lodLevelColor(lod: number, maxLod: number): THREE.Color {
   const t = maxLod > 0 ? lod / maxLod : 0;
   return new THREE.Color().setHSL(0.38 - t * 0.38, 0.85, 0.52);
+}
+
+/** Lambert shade an albedo with the fixed 14:00 sun. */
+export function shadeWithSun(albedo: THREE.Color, normal: THREE.Vector3): THREE.Color {
+  const n = normal.clone().normalize();
+  if (n.dot(n) === 0) return albedo.clone().multiplyScalar(AMBIENT);
+  const diff = Math.max(n.dot(SUN_DIRECTION_14H), 0);
+  return albedo.clone().multiplyScalar(AMBIENT + diff * (1 - AMBIENT));
 }
 
 export function createTerrainMaterial(
@@ -168,8 +170,5 @@ export function heightToTerrainColor(
 ): THREE.Color {
   const h = heightMeters * heightScale;
   const base = elevationBandColor(h);
-  const geoDir = new THREE.Vector3(dir.x, dir.y, dir.z).normalize();
-  const diff = Math.max(geoDir.dot(SUN_DIRECTION_14H), 0);
-  base.multiplyScalar(AMBIENT + diff * (1 - AMBIENT));
-  return base;
+  return shadeWithSun(base, new THREE.Vector3(dir.x, dir.y, dir.z));
 }
