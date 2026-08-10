@@ -186,7 +186,6 @@ export class PlanetViewer {
     this.quadtree.onTileLoaded = (displayKey, chunk, sourceKey) => {
       this.onTileLoaded(displayKey, chunk, sourceKey);
     };
-    this.quadtree.onTileEvicted = (key) => this.onTileEvicted(key);
 
     this.controls.minDistance = toScene(2_000);
     if (options?.flyTo !== false && this.manifest.bounds && this.manifest.coverage === 'regional') {
@@ -419,37 +418,9 @@ export class PlanetViewer {
     this.fallbackGlobe.visible = true;
   }
 
-  private onTileLoaded(displayKey: TileKey, chunk: DecodedChunk, sourceKey: TileKey): void {
-    const id = tileKeyString(displayKey);
-    if (!this.quadtree?.desiredLeaves.has(id)) return;
-    if (this.activeSlots.has(id)) return;
-
-    const patch = this.geometryPool.acquire(displayKey);
-    if (!patch) return;
-
-    let material = this.keyToMaterial.get(id);
-    if (!material) {
-      material = createTerrainMaterial({
-        showRoads: this.editorState.showRoads,
-        showWater: this.editorState.showWater,
-        heightScale: this.editorState.heightScale,
-        planetRadius: this.scenePlanetRadius,
-        lod: displayKey.lod,
-        maxLod: this.manifest?.maxLod ?? displayKey.lod,
-      });
-      if (chunk.osmRoadMask) {
-        updateTerrainMaterial(material, { roadMask: createMaskTexture(chunk.osmRoadMask) });
-      }
-      if (chunk.osmWaterMask) {
-        updateTerrainMaterial(material, { waterMask: createMaskTexture(chunk.osmWaterMask) });
-      }
-      this.keyToMaterial.set(id, material);
-    }
-
-    this.attachChunkToPatch(patch, displayKey, chunk, sourceKey, material);
-    this.activeSlots.set(id, patch.slot);
-    this.fallbackGlobe.visible = false;
-    this.meshNeedsStitch = true;
+  private onTileLoaded(_displayKey: TileKey, _chunk: DecodedChunk, _sourceKey: TileKey): void {
+    // Attach via sync so refine/coarsen swaps stay atomic (no parent/children holes).
+    this.syncActiveMeshes();
   }
 
   private attachChunkToPatch(
@@ -476,15 +447,11 @@ export class PlanetViewer {
     if (!this.quadtree) return;
     let topologyChanged = false;
 
-    for (const id of [...this.activeSlots.keys()]) {
-      if (!this.quadtree.desiredLeaves.has(id)) {
-        this.onTileEvicted(parseTileKeyFromString(id));
-        topologyChanged = true;
-      }
-    }
-
+    // Activate replacements first, then drop coverage only when the new LOD is shown.
     for (const id of this.quadtree.desiredLeaves) {
       if (this.activeSlots.has(id)) continue;
+      if (!this.canActivateDesiredLeaf(id)) continue;
+
       const displayKey = parseTileKeyFromString(id);
       const chunk = this.quadtree.getChunk(displayKey);
       if (!chunk) continue;
@@ -518,12 +485,57 @@ export class PlanetViewer {
       topologyChanged = true;
     }
 
+    for (const id of [...this.activeSlots.keys()]) {
+      if (this.quadtree.desiredLeaves.has(id)) continue;
+      if (!this.canEvictActiveLeaf(id)) continue;
+      this.onTileEvicted(parseTileKeyFromString(id));
+      topologyChanged = true;
+    }
+
     this.fallbackGlobe.visible = this.activeSlots.size === 0;
 
     if (topologyChanged || this.meshNeedsStitch) {
       this.refreshEdgeStitch();
       this.meshNeedsStitch = false;
     }
+  }
+
+  /** During refine, wait until every in-frustum sibling is loaded before swapping. */
+  private canActivateDesiredLeaf(id: string): boolean {
+    if (!this.quadtree) return false;
+    if (!this.quadtree.getChunk(parseTileKeyFromString(id))) return false;
+    const key = parseTileKeyFromString(id);
+    if (key.lod <= 0) return true;
+    const parentId = tileKeyString({
+      face: key.face,
+      lod: key.lod - 1,
+      x: Math.floor(key.x / 2),
+      y: Math.floor(key.y / 2),
+    });
+    if (!this.activeSlots.has(parentId)) return true;
+    const siblings = this.quadtree.getDesiredChildIds(parentId);
+    return siblings.every((cid) => this.quadtree!.getChunk(parseTileKeyFromString(cid)) != null);
+  }
+
+  /** Keep old coverage until the replacement parent/children are active. */
+  private canEvictActiveLeaf(id: string): boolean {
+    if (!this.quadtree) return true;
+    const desiredKids = this.quadtree.getDesiredChildIds(id);
+    if (desiredKids.length > 0) {
+      return desiredKids.every((cid) => this.activeSlots.has(cid));
+    }
+    const key = parseTileKeyFromString(id);
+    if (key.lod <= 0) return true;
+    const parentId = tileKeyString({
+      face: key.face,
+      lod: key.lod - 1,
+      x: Math.floor(key.x / 2),
+      y: Math.floor(key.y / 2),
+    });
+    if (this.quadtree.desiredLeaves.has(parentId)) {
+      return this.activeSlots.has(parentId);
+    }
+    return true;
   }
 
   private onTileEvicted(key: TileKey): void {

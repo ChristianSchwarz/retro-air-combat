@@ -12,6 +12,7 @@ import {
   geometricErrorForLod,
   isChunkFlat,
   isUnderFlatAncestor,
+  regionSpanDegrees,
   sampleGridUv,
   tileBounds,
   tileIntersectsRegion,
@@ -22,6 +23,10 @@ import * as THREE from 'three';
 
 /** Scene units are km; scale pixel threshold so LOD reacts when orbiting a planet. */
 const SCREEN_PIXEL_SCALE = 240;
+/** Coarsen only below this fraction of the refine threshold (hysteresis deadband). */
+const COARSEN_SSE_FACTOR = 0.65;
+/** Max regional root tiles per face before we stop refining the start LOD. */
+const MAX_REGIONAL_ROOT_TILES = 16;
 
 export interface LodConfig {
   sseThreshold: number;
@@ -60,6 +65,8 @@ export class QuadtreeManager {
   readonly flatTiles = new Set<string>();
   /** Tiles confirmed non-planar; may split without keeping parent chunk resident. */
   private readonly mustSplitTiles = new Set<string>();
+  /** Previous frame desired leaves — drives refine/coarsen hysteresis. */
+  private previousLeaves = new Set<string>();
   private lastFlatThreshold = NaN;
   private lastFlatCompression = false;
   private readonly frustum = new THREE.Frustum();
@@ -100,7 +107,10 @@ export class QuadtreeManager {
     const roots: QuadtreeNode[] = [];
 
     for (const face of faces) {
-      let startLod = maxLod;
+      // Pick the finest LOD that still has a small root set (≤16). Breaking on the first
+      // match incorrectly kept LOD 0 (count=1) and flat-compression then never split into
+      // island/mountain detail under an all-ocean coarse parent.
+      let startLod = 0;
       for (let lod = 0; lod <= maxLod; lod++) {
         const n = 1 << lod;
         let count = 0;
@@ -109,10 +119,12 @@ export class QuadtreeManager {
             if (tileIntersectsRegion({ face, lod, x, y }, bounds)) count++;
           }
         }
-        if (count > 0 && count <= 16) {
+        if (count === 0) continue;
+        if (count <= MAX_REGIONAL_ROOT_TILES) {
           startLod = lod;
-          break;
+          continue;
         }
+        break;
       }
 
       const n = 1 << startLod;
@@ -127,6 +139,17 @@ export class QuadtreeManager {
     }
 
     return roots;
+  }
+
+  /**
+   * Coarse regional tiles mostly sample ocean fill outside the DEM and look flat even when
+   * the import bbox has real relief at finer LODs — force refinement past those parents.
+   */
+  private mustRefinePastFlat(key: TileKey): boolean {
+    if (this.manifest.coverage !== 'regional' || !this.config.regionBounds) return false;
+    const regionSpan = regionSpanDegrees(this.config.regionBounds);
+    const tileSpanApproxDeg = 90 / (1 << key.lod);
+    return tileSpanApproxDeg > Math.max(regionSpan * 2, 0.5);
   }
 
   update(camera: THREE.Camera, viewportHeight: number): void {
@@ -158,6 +181,7 @@ export class QuadtreeManager {
 
     this.syncLoading();
     this.evictStale();
+    this.previousLeaves = new Set(this.desiredLeaves);
   }
 
   /** Screen-space-error LOD stats for the current frame. */
@@ -226,18 +250,27 @@ export class QuadtreeManager {
     const pixelsPerKm = viewportHeight / (2 * Math.tan(fovRad / 2));
     const tileWidthKm = (Math.PI * 0.5 * this.config.planetRadius) / (1 << node.key.lod);
     const screenSizePx = (tileWidthKm / distance) * pixelsPerKm;
-    const splitThresholdPx = this.config.sseThreshold * SCREEN_PIXEL_SCALE;
+    const refineThresholdPx = this.config.sseThreshold * SCREEN_PIXEL_SCALE;
+    // Leaves need a higher screen size to refine; split nodes need to shrink further to coarsen.
+    const id = tileKeyString(node.key);
+    const splitThresholdPx = this.previousLeaves.has(id)
+      ? refineThresholdPx
+      : refineThresholdPx * COARSEN_SSE_FACTOR;
 
     const canSplit = node.key.lod < this.manifest.maxLod;
 
     if (canSplit && screenSizePx > splitThresholdPx) {
       if (this.config.flatCompression && this.shouldStayAtLod(node.key)) {
-        this.desiredLeaves.add(tileKeyString(node.key));
+        this.desiredLeaves.add(id);
         return;
       }
 
-      const id = tileKeyString(node.key);
-      if (this.config.flatCompression && !this.loadedChunks.has(id) && !this.mustSplitTiles.has(id)) {
+      if (
+        this.config.flatCompression &&
+        !this.loadedChunks.has(id) &&
+        !this.mustSplitTiles.has(id) &&
+        !this.mustRefinePastFlat(node.key)
+      ) {
         this.desiredLeaves.add(id);
         return;
       }
@@ -254,12 +287,14 @@ export class QuadtreeManager {
         this.traverse(child, camera, viewportHeight, frustum);
       }
     } else {
-      this.desiredLeaves.add(tileKeyString(node.key));
+      this.desiredLeaves.add(id);
     }
   }
 
   /** True when we know this tile should not split further (flat or under a flat ancestor). */
   private shouldStayAtLod(key: TileKey): boolean {
+    if (this.mustRefinePastFlat(key)) return false;
+
     const id = tileKeyString(key);
     if (isUnderFlatAncestor(key, this.flatTiles)) {
       this.flatTiles.add(id);
@@ -373,11 +408,46 @@ export class QuadtreeManager {
 
   private evictStale(): void {
     for (const id of [...this.loadedChunks.keys()]) {
-      if (!this.desiredLeaves.has(id)) {
-        this.loadedChunks.delete(id);
-        this.onTileEvicted?.(parseTileKey(id));
+      if (this.desiredLeaves.has(id)) continue;
+      if (this.shouldRetainForTransition(id)) continue;
+      // Drop chunk data only — mesh removal is owned by PlanetViewer.syncActiveMeshes so
+      // parent↔children swaps can stay atomic (no residency hole between evict and attach).
+      this.loadedChunks.delete(id);
+    }
+  }
+
+  /**
+   * Keep parent/children chunks resident across LOD swaps so the viewer can hold the old
+   * mesh until the replacement LOD is fully loaded (avoids residency holes / flicker).
+   */
+  private shouldRetainForTransition(id: string): boolean {
+    const key = parseTileKey(id);
+    const desiredKids = this.desiredChildIds(key);
+    if (desiredKids.length > 0) {
+      return !desiredKids.every((cid) => this.loadedChunks.has(cid));
+    }
+    if (key.lod <= 0) return false;
+    const parentId = tileKeyString(parentTileKey(key));
+    if (this.desiredLeaves.has(parentId) && !this.loadedChunks.has(parentId)) {
+      return true;
+    }
+    return false;
+  }
+
+  private desiredChildIds(parent: TileKey): string[] {
+    const out: string[] = [];
+    for (const cx of [0, 1] as const) {
+      for (const cy of [0, 1] as const) {
+        const cid = tileKeyString(childTileKey(parent, cx, cy));
+        if (this.desiredLeaves.has(cid)) out.push(cid);
       }
     }
+    return out;
+  }
+
+  /** Desired direct children of a parent that still need to be shown (for mesh swap gating). */
+  getDesiredChildIds(parentId: string): string[] {
+    return this.desiredChildIds(parseTileKey(parentId));
   }
 
   getChunk(key: TileKey): DecodedChunk | undefined {

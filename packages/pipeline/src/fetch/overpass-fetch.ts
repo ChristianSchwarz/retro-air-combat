@@ -1,7 +1,10 @@
 import { RegionBounds, normalizeBounds } from '@retro/shared';
 import { OsmData, OsmNode, OsmWay } from '../osm/osm-parser.js';
 
-const OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
 
 const OVERPASS_QUERY = (b: RegionBounds) => {
   const n = normalizeBounds(b);
@@ -35,20 +38,36 @@ export async function fetchRegionOsm(bounds: RegionBounds): Promise<OsmData> {
   const query = OVERPASS_QUERY(bounds);
   console.log('  Querying Overpass API...');
 
-  const res = await fetch(OVERPASS_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: `data=${encodeURIComponent(query)}`,
-  });
+  let lastError: Error | null = null;
+  for (const endpoint of OVERPASS_ENDPOINTS) {
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          // Overpass prefers the raw QL body; form encoding often gets 406 from some mirrors.
+          'Content-Type': 'text/plain;charset=UTF-8',
+          'User-Agent': 'retro-air-combat/0.1 (regional terrain import)',
+        },
+        body: query,
+      });
 
-  if (!res.ok) {
-    throw new Error(
-      `Overpass API error: HTTP ${res.status}. Try a smaller region or provide --osm override.`,
-    );
+      if (!res.ok) {
+        lastError = new Error(
+          `Overpass API error: HTTP ${res.status} (${endpoint}). Try a smaller region or provide --osm override.`,
+        );
+        console.warn(`  ${lastError.message}`);
+        continue;
+      }
+
+      const data = (await res.json()) as OverpassResponse;
+      return parseOverpassResponse(data);
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      console.warn(`  Overpass request failed (${endpoint}):`, lastError.message);
+    }
   }
 
-  const data = (await res.json()) as OverpassResponse;
-  return parseOverpassResponse(data);
+  throw lastError ?? new Error('Overpass API request failed');
 }
 
 export function parseOverpassResponse(data: OverpassResponse): OsmData {

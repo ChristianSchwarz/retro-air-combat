@@ -11,6 +11,8 @@ import {
   uploadFile,
   waitForImport,
 } from './import.js';
+import { openMapPicker } from './map-picker.js';
+import { openImportFeedback } from './import-feedback.js';
 
 const DEFAULT_PRESET = 'grand-canyon';
 const defaultPreset = REGION_PRESETS[DEFAULT_PRESET]!;
@@ -21,6 +23,7 @@ const statusMessage = document.getElementById('status-message')!;
 const statusStats = document.getElementById('status-stats')!;
 const regionHint = document.getElementById('region-hint')!;
 const loadBtn = document.getElementById('load-cache') as HTMLButtonElement;
+const pickMapBtn = document.getElementById('pick-map-region') as HTMLButtonElement;
 
 const viewer = new PlanetViewer({ container: viewport });
 
@@ -88,10 +91,12 @@ regionFolder.add(regionState, 'maxLon', -180, 180, 0.01).name('Max Lon').onChang
 const regionActions = {
   load: () => void loadSelectedRegion(),
   import: () => void runImport(),
+  pickOnMap: () => void openRegionMapPicker(),
   flyTo: () => viewer.flyToPreview(currentBounds()),
 };
 regionFolder.add(regionActions, 'load').name('Load');
 regionFolder.add(regionActions, 'import').name('Import');
+regionFolder.add(regionActions, 'pickOnMap').name('Pick on Map');
 regionFolder.add(regionActions, 'flyTo').name('Fly to');
 
 const fileState = { demFile: '', osmFile: '' };
@@ -280,6 +285,29 @@ async function loadSelectedRegion(): Promise<void> {
   }
 }
 
+async function openRegionMapPicker(): Promise<void> {
+  const result = await openMapPicker({
+    initialBounds: currentBounds(),
+    initialName: regionState.name,
+  });
+  if (!result) return;
+
+  regionState.minLat = result.bounds.minLat;
+  regionState.maxLat = result.bounds.maxLat;
+  regionState.minLon = result.bounds.minLon;
+  regionState.maxLon = result.bounds.maxLon;
+  regionState.name = result.name;
+  regionState.selectedRegion = '';
+  regionListCtrl.updateDisplay();
+  regionFolder.controllers.forEach((c) => c.updateDisplay());
+  updatePreview();
+  setStatus(`Map area set: ${formatRegionHint(result.name, result.bounds)} (50×50 km)`);
+
+  if (result.importNow) {
+    await runImport();
+  }
+}
+
 async function runImport(): Promise<void> {
   if (isImporting) return;
   isImporting = true;
@@ -290,7 +318,11 @@ async function runImport(): Promise<void> {
     isImporting = false;
     return;
   }
+
+  const feedback = openImportFeedback(regionState.name);
+  feedback.setStarting(`LOD ${est.maxLod} · ~${est.tileCount} tiles · ${est.span.toFixed(2)}° span`);
   setStatus(`Importing ${regionState.name}… (LOD ${est.maxLod}, ~${est.tileCount} tiles)`);
+  pickMapBtn.disabled = true;
 
   try {
     const ping = await fetch('/api/regions');
@@ -304,21 +336,33 @@ async function runImport(): Promise<void> {
     });
 
     await waitForImport(regionId, (p) => {
-      setStatus(`Import ${regionState.name}: ${p.stage} ${Math.round(p.progress * 100)}%`);
+      feedback.update(p);
+      const pct = Math.round(p.progress * 100);
+      const detail = p.message ? ` — ${p.message}` : '';
+      setStatus(`Import ${regionState.name}: ${p.stage} ${pct}%${detail}`);
     });
 
+    feedback.setLoadingViewer();
     regionState.selectedRegion = regionId;
+    regionListCtrl.updateDisplay();
     await refreshRegionList();
     await viewer.loadCache(`/cache/regions/${regionId}`, { fallbackUrl: '/cache/earth' });
     viewer.setRegionBounds(bounds);
     viewer.flyToPreview(bounds);
+    updateRegionHint(true);
+    const summary = `${regionId} · ${viewer.activeSlots.size} tiles visible`;
+    feedback.succeed(summary);
     setStatus(`Imported ${regionState.name} (${regionId}) — ${viewer.activeSlots.size} tiles visible`);
   } catch (err) {
+    feedback.fail(err);
     setStatus(`Import failed: ${err}`);
   } finally {
     isImporting = false;
+    pickMapBtn.disabled = false;
   }
 }
+
+pickMapBtn.addEventListener('click', () => void openRegionMapPicker());
 
 loadBtn.addEventListener('click', async () => {
   loadBtn.textContent = 'Loading...';

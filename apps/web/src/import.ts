@@ -116,8 +116,18 @@ export async function waitForImport(
   while (true) {
     const status = await pollImportStatus(regionId);
     onProgress?.(status);
-    if (status.stage === 'done') return;
     if (status.stage === 'error') throw new Error(status.error ?? 'Import failed');
+    if (status.stage === 'done') {
+      // Status can flip to done slightly before the published cache is readable.
+      const manifest = await fetch(`/cache/regions/${regionId}/manifest.json`);
+      if (manifest.ok) return;
+      onProgress?.({
+        stage: 'building_tiles',
+        progress: 0.99,
+        message: 'Waiting for region cache…',
+        regionId,
+      });
+    }
     await new Promise((r) => setTimeout(r, 1000));
   }
 }

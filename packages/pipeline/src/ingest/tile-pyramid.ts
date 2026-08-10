@@ -11,6 +11,7 @@ import {
   facesIntersectingRegion,
   isFlatHeights,
   isUnderFlatAncestor,
+  regionSpanDegrees,
   sampleGridUv,
   tileBounds,
   tileIntersectsRegion,
@@ -20,6 +21,18 @@ import {
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { DemDataset, sampleDemBilinear } from './gdal-ingest.js';
+
+/**
+ * Coarse cube-face tiles mostly sample outside a small regional DEM (ocean fill → 0).
+ * Treating those as flat parents skips all island/mountain detail under them.
+ * Only allow compression skipping once the tile footprint is comparable to the region.
+ */
+function allowFlatParentSkip(key: TileKey, region?: RegionBounds): boolean {
+  if (!region) return true;
+  const regionSpan = regionSpanDegrees(region);
+  const tileSpanApproxDeg = 90 / (1 << key.lod);
+  return tileSpanApproxDeg <= Math.max(regionSpan * 2, 0.5);
+}
 
 export interface PyramidOptions {
   outDir: string;
@@ -190,7 +203,13 @@ export async function buildPyramid(options: PyramidOptions): Promise<PyramidResu
       },
     );
 
-    for (const id of flatTiles) flatParents.add(id);
+    for (const id of flatTiles) {
+      const [face, lod, x, y] = id.split('/').map(Number);
+      const key = { face: face as CubeFace, lod, x, y };
+      if (allowFlatParentSkip(key, options.regionBounds)) {
+        flatParents.add(id);
+      }
+    }
     tileCount += tilesAtLod.length;
     flatTileCount += flatTiles.length;
   }

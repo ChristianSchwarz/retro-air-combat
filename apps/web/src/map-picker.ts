@@ -1,0 +1,218 @@
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import { RegionBounds, regionCenter } from '@retro/shared';
+import { estimateImport, formatRegionLocation } from './import.js';
+
+const REGION_SIZE_KM = 50;
+const METERS_PER_DEG_LAT = 111_320;
+
+export function boundsFromCenterKm(
+  lat: number,
+  lon: number,
+  sizeKm = REGION_SIZE_KM,
+): RegionBounds {
+  const halfLat = (sizeKm * 500) / METERS_PER_DEG_LAT;
+  const cosLat = Math.cos((lat * Math.PI) / 180);
+  const metersPerDegLon = METERS_PER_DEG_LAT * Math.max(0.01, Math.abs(cosLat));
+  const halfLon = (sizeKm * 500) / metersPerDegLon;
+  return {
+    minLat: Math.max(-90, lat - halfLat),
+    maxLat: Math.min(90, lat + halfLat),
+    minLon: Math.max(-180, lon - halfLon),
+    maxLon: Math.min(180, lon + halfLon),
+  };
+}
+
+export interface MapPickerResult {
+  bounds: RegionBounds;
+  name: string;
+  importNow: boolean;
+}
+
+export interface MapPickerOptions {
+  initialBounds?: RegionBounds;
+  initialName?: string;
+}
+
+/**
+ * Modal OSM map picker for a fixed 50×50 km import region.
+ * Pan/zoom to place the yellow selection square; confirm to apply.
+ */
+export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPickerResult | null> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement('div');
+    overlay.className = 'map-picker-overlay';
+    overlay.innerHTML = `
+      <div class="map-picker-dialog" role="dialog" aria-modal="true" aria-labelledby="map-picker-title">
+        <header class="map-picker-header">
+          <div>
+            <h2 id="map-picker-title">Choose import area</h2>
+            <p class="map-picker-subtitle">Pan the map to place a fixed ${REGION_SIZE_KM}×${REGION_SIZE_KM} km region</p>
+          </div>
+          <button type="button" class="map-picker-close" aria-label="Close">&times;</button>
+        </header>
+        <div class="map-picker-toolbar">
+          <label class="map-picker-field">
+            <span>Name</span>
+            <input type="text" class="map-picker-name" maxlength="80" />
+          </label>
+          <label class="map-picker-field map-picker-search-field">
+            <span>Go to</span>
+            <input type="text" class="map-picker-search" placeholder="lat, lon or place search…" />
+          </label>
+          <button type="button" class="map-picker-search-btn">Go</button>
+        </div>
+        <div class="map-picker-map"></div>
+        <div class="map-picker-meta">
+          <span class="map-picker-info"></span>
+          <span class="map-picker-hint">Yellow box = ${REGION_SIZE_KM}×${REGION_SIZE_KM} km import area</span>
+        </div>
+        <footer class="map-picker-footer">
+          <button type="button" class="map-picker-cancel">Cancel</button>
+          <button type="button" class="map-picker-apply">Use area</button>
+          <button type="button" class="map-picker-import">Import area</button>
+        </footer>
+      </div>
+    `;
+
+    document.body.appendChild(overlay);
+
+    const mapEl = overlay.querySelector('.map-picker-map') as HTMLElement;
+    const nameInput = overlay.querySelector('.map-picker-name') as HTMLInputElement;
+    const searchInput = overlay.querySelector('.map-picker-search') as HTMLInputElement;
+    const infoEl = overlay.querySelector('.map-picker-info') as HTMLElement;
+    const closeBtn = overlay.querySelector('.map-picker-close') as HTMLButtonElement;
+    const cancelBtn = overlay.querySelector('.map-picker-cancel') as HTMLButtonElement;
+    const applyBtn = overlay.querySelector('.map-picker-apply') as HTMLButtonElement;
+    const importBtn = overlay.querySelector('.map-picker-import') as HTMLButtonElement;
+    const searchBtn = overlay.querySelector('.map-picker-search-btn') as HTMLButtonElement;
+
+    const seed = options.initialBounds ?? boundsFromCenterKm(36.3, -112.0);
+    const center = regionCenter(seed);
+    nameInput.value = options.initialName?.trim() || 'Custom Region';
+
+    const map = L.map(mapEl, {
+      zoomControl: true,
+      attributionControl: true,
+    }).setView([center.lat, center.lon], 9);
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+    }).addTo(map);
+
+    const rect = L.rectangle(boundsToLatLngs(seed), {
+      color: '#ffcc22',
+      weight: 2,
+      fillColor: '#ffcc22',
+      fillOpacity: 0.15,
+      interactive: false,
+    }).addTo(map);
+
+    let currentBounds = seed;
+
+    function syncFromMapCenter(): void {
+      const c = map.getCenter();
+      currentBounds = boundsFromCenterKm(c.lat, c.lng);
+      rect.setBounds(boundsToLatLngs(currentBounds));
+      const est = estimateImport(currentBounds);
+      infoEl.textContent = `${formatRegionLocation(currentBounds)} · ${REGION_SIZE_KM}×${REGION_SIZE_KM} km · ~${est.tileCount} tiles (LOD ${est.maxLod})`;
+    }
+
+    map.on('move', syncFromMapCenter);
+    // Leaflet needs a layout pass after the dialog is in the DOM.
+    requestAnimationFrame(() => {
+      map.invalidateSize();
+      syncFromMapCenter();
+    });
+
+    function finish(result: MapPickerResult | null): void {
+      map.remove();
+      overlay.remove();
+      window.removeEventListener('keydown', onKeyDown);
+      resolve(result);
+    }
+
+    function confirm(importNow: boolean): void {
+      const name = nameInput.value.trim() || 'Custom Region';
+      finish({ bounds: currentBounds, name, importNow });
+    }
+
+    function onKeyDown(e: KeyboardEvent): void {
+      if (e.key === 'Escape') finish(null);
+    }
+
+    async function goToSearch(): Promise<void> {
+      const q = searchInput.value.trim();
+      if (!q) return;
+
+      const coords = parseLatLon(q);
+      if (coords) {
+        map.setView([coords.lat, coords.lon], Math.max(map.getZoom(), 9));
+        return;
+      }
+
+      searchBtn.disabled = true;
+      searchBtn.textContent = '…';
+      try {
+        const url = new URL('https://nominatim.openstreetmap.org/search');
+        url.searchParams.set('q', q);
+        url.searchParams.set('format', 'json');
+        url.searchParams.set('limit', '1');
+        const res = await fetch(url.toString(), {
+          headers: { Accept: 'application/json' },
+        });
+        if (!res.ok) throw new Error(`Search failed (${res.status})`);
+        const results = (await res.json()) as Array<{ lat: string; lon: string; display_name?: string }>;
+        const hit = results[0];
+        if (!hit) {
+          infoEl.textContent = `No results for “${q}”`;
+          return;
+        }
+        map.setView([Number(hit.lat), Number(hit.lon)], 10);
+        if (!nameInput.value.trim() || nameInput.value === 'Custom Region') {
+          const short = hit.display_name?.split(',')[0]?.trim();
+          if (short) nameInput.value = short;
+        }
+      } catch (err) {
+        infoEl.textContent = `Search error: ${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        searchBtn.disabled = false;
+        searchBtn.textContent = 'Go';
+      }
+    }
+
+    closeBtn.addEventListener('click', () => finish(null));
+    cancelBtn.addEventListener('click', () => finish(null));
+    applyBtn.addEventListener('click', () => confirm(false));
+    importBtn.addEventListener('click', () => confirm(true));
+    searchBtn.addEventListener('click', () => void goToSearch());
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void goToSearch();
+      }
+    });
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay) finish(null);
+    });
+    window.addEventListener('keydown', onKeyDown);
+  });
+}
+
+function boundsToLatLngs(bounds: RegionBounds): L.LatLngBoundsExpression {
+  return [
+    [bounds.minLat, bounds.minLon],
+    [bounds.maxLat, bounds.maxLon],
+  ];
+}
+
+function parseLatLon(text: string): { lat: number; lon: number } | null {
+  const m = text.match(/^\s*(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (!m) return null;
+  const lat = Number(m[1]);
+  const lon = Number(m[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  return { lat, lon };
+}

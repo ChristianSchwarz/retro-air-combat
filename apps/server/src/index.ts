@@ -57,11 +57,23 @@ app.get('/api/regions', async (c) => {
   return c.json(regions);
 });
 
-app.get('/api/regions/:id/status', (c) => {
-  const job = jobs.get(c.req.param('id'));
-  if (job) return c.json(job.status);
+app.get('/api/regions/:id/status', async (c) => {
   const regionId = c.req.param('id');
-  return c.json({ stage: 'done', progress: 1, regionId } satisfies ImportProgress);
+  const job = jobs.get(regionId);
+  if (job) return c.json(job.status);
+
+  // Job finished (or server restarted): only report done if the region cache exists.
+  try {
+    await readFile(join(regionsDir, regionId, MANIFEST_FILENAME), 'utf-8');
+    return c.json({ stage: 'done', progress: 1, regionId } satisfies ImportProgress);
+  } catch {
+    return c.json({
+      stage: 'error',
+      progress: 0,
+      error: 'Import job not found — restart import',
+      regionId,
+    } satisfies ImportProgress);
+  }
 });
 
 app.post('/api/regions/import', async (c) => {
@@ -92,12 +104,29 @@ app.post('/api/regions/import', async (c) => {
     demPath: body.demPath,
     osmPath: body.osmPath,
     onProgress: (p) => {
+      // Pipeline reports "done" before tiles are copied into the web public cache.
+      // Keep the job non-done until publishRegionToWeb finishes below.
+      if (p.stage === 'done') {
+        job.status = {
+          stage: 'building_tiles',
+          progress: 0.98,
+          message: 'Publishing region cache…',
+          regionId,
+        };
+        return;
+      }
       job.status = { ...p, regionId };
     },
   };
 
   job.promise = importRegion(options)
     .then(async () => {
+      job.status = {
+        stage: 'building_tiles',
+        progress: 0.99,
+        message: 'Publishing region cache…',
+        regionId,
+      };
       await publishRegionToWeb(regionId);
       job.status = { stage: 'done', progress: 1, regionId };
     })
