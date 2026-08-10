@@ -254,6 +254,11 @@ body,
   min-width: 160px;
 }
 
+.map-picker-field input.map-picker-lod {
+  min-width: 72px;
+  width: 72px;
+}
+
 .map-picker-search-field {
   flex: 1;
   min-width: 220px;

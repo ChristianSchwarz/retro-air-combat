@@ -1,7 +1,13 @@
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { RegionBounds, regionCenter } from '@retro/shared';
-import { estimateImport, formatRegionLocation } from './import.js';
+import {
+  MAX_IMPORT_LOD,
+  MIN_IMPORT_LOD,
+  clampImportLod,
+  estimateImport,
+  formatRegionLocation,
+} from './import.js';
 
 const REGION_SIZE_KM = 50;
 const METERS_PER_DEG_LAT = 111_320;
@@ -26,12 +32,14 @@ export function boundsFromCenterKm(
 export interface MapPickerResult {
   bounds: RegionBounds;
   name: string;
+  maxLod: number;
   importNow: boolean;
 }
 
 export interface MapPickerOptions {
   initialBounds?: RegionBounds;
   initialName?: string;
+  initialMaxLod?: number;
 }
 
 /**
@@ -56,6 +64,10 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
             <span>Name</span>
             <input type="text" class="map-picker-name" maxlength="80" />
           </label>
+          <label class="map-picker-field">
+            <span>Max LOD</span>
+            <input type="number" class="map-picker-lod" min="${MIN_IMPORT_LOD}" max="${MAX_IMPORT_LOD}" step="1" />
+          </label>
           <label class="map-picker-field map-picker-search-field">
             <span>Go to</span>
             <input type="text" class="map-picker-search" placeholder="lat, lon or place search…" />
@@ -79,6 +91,7 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
 
     const mapEl = overlay.querySelector('.map-picker-map') as HTMLElement;
     const nameInput = overlay.querySelector('.map-picker-name') as HTMLInputElement;
+    const lodInput = overlay.querySelector('.map-picker-lod') as HTMLInputElement;
     const searchInput = overlay.querySelector('.map-picker-search') as HTMLInputElement;
     const infoEl = overlay.querySelector('.map-picker-info') as HTMLElement;
     const closeBtn = overlay.querySelector('.map-picker-close') as HTMLButtonElement;
@@ -90,6 +103,12 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
     const seed = options.initialBounds ?? boundsFromCenterKm(36.3, -112.0);
     const center = regionCenter(seed);
     nameInput.value = options.initialName?.trim() || 'Custom Region';
+    const seedEst = estimateImport(seed, options.initialMaxLod);
+    lodInput.value = String(options.initialMaxLod ?? seedEst.recommendedLod);
+
+    function selectedMaxLod(): number {
+      return clampImportLod(Number(lodInput.value) || seedEst.recommendedLod);
+    }
 
     const map = L.map(mapEl, {
       zoomControl: true,
@@ -115,11 +134,14 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
       const c = map.getCenter();
       currentBounds = boundsFromCenterKm(c.lat, c.lng);
       rect.setBounds(boundsToLatLngs(currentBounds));
-      const est = estimateImport(currentBounds);
-      infoEl.textContent = `${formatRegionLocation(currentBounds)} · ${REGION_SIZE_KM}×${REGION_SIZE_KM} km · ~${est.tileCount} tiles (LOD ${est.maxLod})`;
+      const est = estimateImport(currentBounds, selectedMaxLod());
+      const rec =
+        est.maxLod === est.recommendedLod ? '' : ` · recommended ${est.recommendedLod}`;
+      infoEl.textContent = `${formatRegionLocation(currentBounds)} · ${REGION_SIZE_KM}×${REGION_SIZE_KM} km · ~${est.tileCount} tiles (LOD ${est.maxLod}${rec})`;
     }
 
     map.on('move', syncFromMapCenter);
+    lodInput.addEventListener('input', syncFromMapCenter);
     // Leaflet needs a layout pass after the dialog is in the DOM.
     requestAnimationFrame(() => {
       map.invalidateSize();
@@ -135,7 +157,7 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
 
     function confirm(importNow: boolean): void {
       const name = nameInput.value.trim() || 'Custom Region';
-      finish({ bounds: currentBounds, name, importNow });
+      finish({ bounds: currentBounds, name, maxLod: selectedMaxLod(), importNow });
     }
 
     function onKeyDown(e: KeyboardEvent): void {

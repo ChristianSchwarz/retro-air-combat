@@ -141,9 +141,22 @@ export async function uploadFile(file: File): Promise<string> {
   return data.path;
 }
 
-export function estimateImport(bounds: RegionBounds): { maxLod: number; tileCount: number; span: number } {
-  const span = regionSpanDegrees(bounds);
-  const maxLod = estimateMaxLodForRegion(span);
-  const tileCount = countTilesForRegion(bounds, maxLod);
-  return { maxLod, tileCount, span };
+const MIN_IMPORT_LOD = 6;
+const MAX_IMPORT_LOD = 14;
+
+export function clampImportLod(maxLod: number): number {
+  return Math.max(MIN_IMPORT_LOD, Math.min(MAX_IMPORT_LOD, Math.round(maxLod)));
 }
+
+export function estimateImport(
+  bounds: RegionBounds,
+  maxLodOverride?: number,
+): { maxLod: number; recommendedLod: number; tileCount: number; span: number } {
+  const span = regionSpanDegrees(bounds);
+  const recommendedLod = estimateMaxLodForRegion(span);
+  const maxLod = clampImportLod(maxLodOverride ?? recommendedLod);
+  const tileCount = countTilesForRegion(bounds, maxLod);
+  return { maxLod, recommendedLod, tileCount, span };
+}
+
+export { MIN_IMPORT_LOD, MAX_IMPORT_LOD };

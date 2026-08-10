@@ -5,6 +5,7 @@ import {
   facesIntersectingRegion,
   normalizeBounds,
   tileIntersectsRegion,
+  tilesIntersectingRegionAtLod,
   latLonToFaceUv,
 } from '../index.js';
 
@@ -52,5 +53,20 @@ describe('region bounds', () => {
       }
     }
     expect(lod8).toBeGreaterThan(40);
+  });
+
+  it('enumerates high-LOD regional tiles without scanning the full face', () => {
+    const canarias = {
+      minLat: 27.73,
+      maxLat: 28.18,
+      minLon: -15.85,
+      maxLon: -15.34,
+    };
+    const { face } = latLonToFaceUv(27.95, -15.6);
+    const started = performance.now();
+    const tiles = tilesIntersectingRegionAtLod(face, 12, canarias);
+    expect(performance.now() - started).toBeLessThan(500);
+    expect(tiles.length).toBeGreaterThan(10);
+    expect(tiles.length).toBeLessThan(500);
   });
 });

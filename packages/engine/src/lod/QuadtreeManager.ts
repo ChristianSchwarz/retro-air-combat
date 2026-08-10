@@ -18,6 +18,7 @@ import {
   tileIntersectsRegion,
   tileKeyString,
   tilePath,
+  tilesIntersectingRegionAtLod,
 } from '@retro/shared';
 import * as THREE from 'three';
 
@@ -112,13 +113,7 @@ export class QuadtreeManager {
       // island/mountain detail under an all-ocean coarse parent.
       let startLod = 0;
       for (let lod = 0; lod <= maxLod; lod++) {
-        const n = 1 << lod;
-        let count = 0;
-        for (let x = 0; x < n; x++) {
-          for (let y = 0; y < n; y++) {
-            if (tileIntersectsRegion({ face, lod, x, y }, bounds)) count++;
-          }
-        }
+        const count = tilesIntersectingRegionAtLod(face, lod, bounds).length;
         if (count === 0) continue;
         if (count <= MAX_REGIONAL_ROOT_TILES) {
           startLod = lod;
@@ -127,14 +122,8 @@ export class QuadtreeManager {
         break;
       }
 
-      const n = 1 << startLod;
-      for (let x = 0; x < n; x++) {
-        for (let y = 0; y < n; y++) {
-          const key: TileKey = { face, lod: startLod, x, y };
-          if (tileIntersectsRegion(key, bounds)) {
-            roots.push(this.createNode(key));
-          }
-        }
+      for (const key of tilesIntersectingRegionAtLod(face, startLod, bounds)) {
+        roots.push(this.createNode(key));
       }
     }
 

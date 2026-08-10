@@ -14,9 +14,9 @@ import {
   regionSpanDegrees,
   sampleGridUv,
   tileBounds,
-  tileIntersectsRegion,
   tileKeyString,
   tilePath,
+  tilesIntersectingRegionAtLod,
 } from '@retro/shared';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -46,6 +46,8 @@ export interface PyramidOptions {
   flatCompression?: boolean;
   /** Max planar deviation (m) to treat a tile as flat. */
   flatThresholdM?: number;
+  /** Build progress: overall in [0,1] across all LODs. */
+  onProgress?: (p: { lod: number; done: number; totalAtLod: number; overall: number }) => void;
 }
 
 export interface PyramidResult {
@@ -58,13 +60,27 @@ export interface PyramidResult {
 function enumerateTiles(face: CubeFace, maxLod: number, region?: RegionBounds): TileKey[] {
   const tiles: TileKey[] = [];
   for (let lod = 0; lod <= maxLod; lod++) {
+    if (region) {
+      tiles.push(...tilesIntersectingRegionAtLod(face, lod, region));
+      continue;
+    }
     const count = 1 << lod;
     for (let x = 0; x < count; x++) {
       for (let y = 0; y < count; y++) {
-        const key = { face, lod, x, y };
-        if (region && !tileIntersectsRegion(key, region)) continue;
-        tiles.push(key);
+        tiles.push({ face, lod, x, y });
       }
+    }
+  }
+  return tiles;
+}
+
+function enumerateTilesAtLod(face: CubeFace, lod: number, region?: RegionBounds): TileKey[] {
+  if (region) return tilesIntersectingRegionAtLod(face, lod, region);
+  const count = 1 << lod;
+  const tiles: TileKey[] = [];
+  for (let x = 0; x < count; x++) {
+    for (let y = 0; y < count; y++) {
+      tiles.push({ face, lod, x, y });
     }
   }
   return tiles;
@@ -170,25 +186,29 @@ export async function buildPyramid(options: PyramidOptions): Promise<PyramidResu
   let tileCount = 0;
   let flatTileCount = 0;
   let skippedTileCount = 0;
+  const lodCount = options.maxLod + 1;
 
   for (let lod = 0; lod <= options.maxLod; lod++) {
     const tilesAtLod: TileKey[] = [];
     for (const face of faces) {
-      const count = 1 << lod;
-      for (let x = 0; x < count; x++) {
-        for (let y = 0; y < count; y++) {
-          const key = { face, lod, x, y };
-          if (options.regionBounds && !tileIntersectsRegion(key, options.regionBounds)) continue;
-          if (isUnderFlatAncestor(key, flatParents)) {
-            skippedTileCount++;
-            continue;
-          }
-          tilesAtLod.push(key);
+      for (const key of enumerateTilesAtLod(face, lod, options.regionBounds)) {
+        if (isUnderFlatAncestor(key, flatParents)) {
+          skippedTileCount++;
+          continue;
         }
+        tilesAtLod.push(key);
       }
     }
 
-    if (tilesAtLod.length === 0) continue;
+    if (tilesAtLod.length === 0) {
+      options.onProgress?.({
+        lod,
+        done: 0,
+        totalAtLod: 0,
+        overall: (lod + 1) / lodCount,
+      });
+      continue;
+    }
 
     const { flatTiles } = await buildTilesParallel(
       tilesAtLod,
@@ -197,15 +217,21 @@ export async function buildPyramid(options: PyramidOptions): Promise<PyramidResu
       concurrency,
       flatThresholdM,
       (done, total) => {
-        if (done % 50 === 0 || done === total) {
+        if (done % 25 === 0 || done === total) {
           console.log(`  LOD ${lod}: ${done}/${total}`);
         }
+        options.onProgress?.({
+          lod,
+          done,
+          totalAtLod: total,
+          overall: (lod + done / Math.max(total, 1)) / lodCount,
+        });
       },
     );
 
     for (const id of flatTiles) {
-      const [face, lod, x, y] = id.split('/').map(Number);
-      const key = { face: face as CubeFace, lod, x, y };
+      const [face, flatLod, x, y] = id.split('/').map(Number);
+      const key = { face: face as CubeFace, lod: flatLod, x, y };
       if (allowFlatParentSkip(key, options.regionBounds)) {
         flatParents.add(id);
       }

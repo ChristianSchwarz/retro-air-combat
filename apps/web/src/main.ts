@@ -2,6 +2,8 @@ import GUI from 'lil-gui';
 import { PlanetViewer } from '@retro/engine';
 import { RegionBounds } from '@retro/shared';
 import {
+  MAX_IMPORT_LOD,
+  MIN_IMPORT_LOD,
   REGION_PRESETS,
   RegionSummary,
   estimateImport,
@@ -16,6 +18,7 @@ import { openImportFeedback } from './import-feedback.js';
 
 const DEFAULT_PRESET = 'grand-canyon';
 const defaultPreset = REGION_PRESETS[DEFAULT_PRESET]!;
+const defaultEstimate = estimateImport(defaultPreset.bounds);
 
 const viewport = document.getElementById('viewport')!;
 const sidebar = document.getElementById('sidebar')!;
@@ -35,6 +38,7 @@ const regionState = {
   maxLat: defaultPreset.bounds.maxLat,
   minLon: defaultPreset.bounds.minLon,
   maxLon: defaultPreset.bounds.maxLon,
+  maxLod: defaultEstimate.recommendedLod,
   demPath: '',
   osmPath: '',
 };
@@ -83,10 +87,14 @@ regionFolder
   });
 
 regionFolder.add(regionState, 'name').name('Name');
-regionFolder.add(regionState, 'minLat', -90, 90, 0.01).name('Min Lat').onChange(updatePreview);
-regionFolder.add(regionState, 'maxLat', -90, 90, 0.01).name('Max Lat').onChange(updatePreview);
-regionFolder.add(regionState, 'minLon', -180, 180, 0.01).name('Min Lon').onChange(updatePreview);
-regionFolder.add(regionState, 'maxLon', -180, 180, 0.01).name('Max Lon').onChange(updatePreview);
+regionFolder.add(regionState, 'minLat', -90, 90, 0.01).name('Min Lat').onChange(onBoundsChanged);
+regionFolder.add(regionState, 'maxLat', -90, 90, 0.01).name('Max Lat').onChange(onBoundsChanged);
+regionFolder.add(regionState, 'minLon', -180, 180, 0.01).name('Min Lon').onChange(onBoundsChanged);
+regionFolder.add(regionState, 'maxLon', -180, 180, 0.01).name('Max Lon').onChange(onBoundsChanged);
+regionFolder
+  .add(regionState, 'maxLod', MIN_IMPORT_LOD, MAX_IMPORT_LOD, 1)
+  .name('Max LOD')
+  .onChange(() => updatePreview());
 
 const regionActions = {
   load: () => void loadSelectedRegion(),
@@ -143,7 +151,7 @@ lod
   .onChange(() => viewer.applyEditorState());
 lod.add(viewer.editorState, 'flatCompression').name('Merge Flat Areas').onChange(() => viewer.applyEditorState());
 lod
-  .add(viewer.editorState, 'flatThresholdM', 25, 5000, 25)
+  .add(viewer.editorState, 'flatThresholdM', 0, 5000, 25)
   .name('Planar Error (m)')
   .onChange(() => viewer.applyEditorState());
 lod.add(viewer.editorState, 'restrictedQuadtree').name('Restricted Quadtree').onChange(() => viewer.applyEditorState());
@@ -168,15 +176,29 @@ function currentPresetMeta(): { name: string; place?: string } {
   return { name: regionState.name, place: preset?.place };
 }
 
+function currentEstimate() {
+  return estimateImport(currentBounds(), regionState.maxLod);
+}
+
+function syncRecommendedLod(): void {
+  regionState.maxLod = estimateImport(currentBounds()).recommendedLod;
+}
+
+function onBoundsChanged(): void {
+  syncRecommendedLod();
+  regionFolder.controllers.forEach((c) => c.updateDisplay());
+  updatePreview();
+}
+
 function updateRegionHint(loaded = false): void {
   const bounds = currentBounds();
   const { name, place } = currentPresetMeta();
-  const est = estimateImport(bounds);
+  const est = currentEstimate();
   const location = formatRegionHint(name, bounds, place);
   regionHint.hidden = false;
   regionHint.innerHTML = loaded
     ? `<strong>${name}</strong><span class="region-hint-sub">${location}<br/>Terrain loaded — orbit to explore canyon relief.</span>`
-    : `<strong>${name}</strong><span class="region-hint-sub">${location}<br/>Click <em>Load</em> (cached) or <em>Import</em> (~${est.tileCount} tiles).</span>`;
+    : `<strong>${name}</strong><span class="region-hint-sub">${location}<br/>Click <em>Load</em> (cached) or <em>Import</em> (LOD ${est.maxLod}, ~${est.tileCount} tiles).</span>`;
 }
 
 function applyPreset(key: string, options?: { loadSaved?: boolean }): void {
@@ -188,6 +210,7 @@ function applyPreset(key: string, options?: { loadSaved?: boolean }): void {
   regionState.maxLat = p.bounds.maxLat;
   regionState.minLon = p.bounds.minLon;
   regionState.maxLon = p.bounds.maxLon;
+  syncRecommendedLod();
   const saved = savedRegions.find((r) => r.id === key);
   if (options?.loadSaved && saved) {
     regionState.selectedRegion = saved.id;
@@ -206,6 +229,7 @@ function syncFormFromRegion(region: RegionSummary): void {
     regionState.maxLat = region.bounds.maxLat;
     regionState.minLon = region.bounds.minLon;
     regionState.maxLon = region.bounds.maxLon;
+    syncRecommendedLod();
   }
   regionFolder.controllers.forEach((c) => c.updateDisplay());
 }
@@ -224,10 +248,14 @@ function updatePreview(): void {
   const bounds = currentBounds();
   viewer.setRegionBounds(bounds);
   viewer.flyToPreview(bounds);
-  const est = estimateImport(bounds);
+  const est = currentEstimate();
   const { name, place } = currentPresetMeta();
   updateRegionHint(false);
-  setStatus(`${formatRegionHint(name, bounds, place)} — Import for elevation (~${est.tileCount} tiles)`);
+  const rec =
+    est.maxLod === est.recommendedLod ? '' : ` · recommended ${est.recommendedLod}`;
+  setStatus(
+    `${formatRegionHint(name, bounds, place)} — Import LOD ${est.maxLod}${rec} (~${est.tileCount} tiles)`,
+  );
 }
 
 async function refreshRegionList(): Promise<void> {
@@ -289,6 +317,7 @@ async function openRegionMapPicker(): Promise<void> {
   const result = await openMapPicker({
     initialBounds: currentBounds(),
     initialName: regionState.name,
+    initialMaxLod: regionState.maxLod,
   });
   if (!result) return;
 
@@ -297,11 +326,14 @@ async function openRegionMapPicker(): Promise<void> {
   regionState.minLon = result.bounds.minLon;
   regionState.maxLon = result.bounds.maxLon;
   regionState.name = result.name;
+  regionState.maxLod = result.maxLod;
   regionState.selectedRegion = '';
   regionListCtrl.updateDisplay();
   regionFolder.controllers.forEach((c) => c.updateDisplay());
   updatePreview();
-  setStatus(`Map area set: ${formatRegionHint(result.name, result.bounds)} (50×50 km)`);
+  setStatus(
+    `Map area set: ${formatRegionHint(result.name, result.bounds)} (50×50 km, LOD ${result.maxLod})`,
+  );
 
   if (result.importNow) {
     await runImport();
@@ -312,7 +344,7 @@ async function runImport(): Promise<void> {
   if (isImporting) return;
   isImporting = true;
   const bounds = currentBounds();
-  const est = estimateImport(bounds);
+  const est = currentEstimate();
   if (est.span > 2 + 1e-6) {
     setStatus(`Region too large (${est.span.toFixed(1)}°) — max 2° per side. Shrink the bbox.`);
     isImporting = false;

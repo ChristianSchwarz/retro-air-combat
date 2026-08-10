@@ -71,6 +71,67 @@ export function tileIntersectsRegion(key: TileKey, region: RegionBounds): boolea
   return false;
 }
 
+/** UV AABB of a lat/lon region on one cube face, or null if the region misses the face. */
+export function regionUvBoundsOnFace(
+  face: CubeFace,
+  region: RegionBounds,
+): { uMin: number; uMax: number; vMin: number; vMax: number } | null {
+  const b = normalizeBounds(region);
+  let uMin = 1;
+  let uMax = 0;
+  let vMin = 1;
+  let vMax = 0;
+  let any = false;
+  const steps = 48;
+  for (let latI = 0; latI <= steps; latI++) {
+    for (let lonI = 0; lonI <= steps; lonI++) {
+      const lat = b.minLat + (latI / steps) * (b.maxLat - b.minLat);
+      const lon = b.minLon + (lonI / steps) * (b.maxLon - b.minLon);
+      const hit = latLonToFaceUv(lat, lon);
+      if (hit.face !== face) continue;
+      any = true;
+      uMin = Math.min(uMin, hit.u);
+      uMax = Math.max(uMax, hit.u);
+      vMin = Math.min(vMin, hit.v);
+      vMax = Math.max(vMax, hit.v);
+    }
+  }
+  if (!any) return null;
+  const pad = 1 / 512;
+  return {
+    uMin: Math.max(0, uMin - pad),
+    uMax: Math.min(1, uMax + pad),
+    vMin: Math.max(0, vMin - pad),
+    vMax: Math.min(1, vMax + pad),
+  };
+}
+
+/**
+ * Tiles on `face` at `lod` that intersect `region`.
+ * Uses a UV AABB so high LODs stay O(region coverage) instead of O(4^lod).
+ */
+export function tilesIntersectingRegionAtLod(
+  face: CubeFace,
+  lod: number,
+  region: RegionBounds,
+): TileKey[] {
+  const uv = regionUvBoundsOnFace(face, region);
+  if (!uv) return [];
+  const n = 1 << lod;
+  const x0 = Math.max(0, Math.floor(uv.uMin * n) - 1);
+  const x1 = Math.min(n - 1, Math.floor(uv.uMax * n) + 1);
+  const y0 = Math.max(0, Math.floor(uv.vMin * n) - 1);
+  const y1 = Math.min(n - 1, Math.floor(uv.vMax * n) + 1);
+  const keys: TileKey[] = [];
+  for (let x = x0; x <= x1; x++) {
+    for (let y = y0; y <= y1; y++) {
+      const key = { face, lod, x, y };
+      if (tileIntersectsRegion(key, region)) keys.push(key);
+    }
+  }
+  return keys;
+}
+
 export function facesIntersectingRegion(region: RegionBounds): CubeFace[] {
   const b = normalizeBounds(region);
   const faces = new Set<CubeFace>();
@@ -117,16 +178,10 @@ export function validateRegionSize(bounds: RegionBounds, maxSpanDeg = 2): void {
 
 export function countTilesForRegion(region: RegionBounds, maxLod: number): number {
   const faces = facesIntersectingRegion(region);
-  const cappedLod = Math.min(maxLod, 8);
   let count = 0;
   for (const face of faces) {
-    for (let lod = 0; lod <= cappedLod; lod++) {
-      const n = 1 << lod;
-      for (let x = 0; x < n; x++) {
-        for (let y = 0; y < n; y++) {
-          if (tileIntersectsRegion({ face, lod, x, y }, region)) count++;
-        }
-      }
+    for (let lod = 0; lod <= maxLod; lod++) {
+      count += tilesIntersectingRegionAtLod(face, lod, region).length;
     }
   }
   return count;
