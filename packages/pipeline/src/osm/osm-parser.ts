@@ -20,6 +20,8 @@ export interface OsmData {
   roads: OsmWay[];
   waterWays: OsmWay[];
   waterPolygons: OsmWay[];
+  /** Open ways tagged natural=coastline (water on the right). */
+  coastlines: OsmWay[];
 }
 
 export async function parseOsmPbf(path: string, bounds?: {
@@ -61,10 +63,13 @@ export async function parseOsmPbf(path: string, bounds?: {
   const roads: OsmWay[] = [];
   const waterWays: OsmWay[] = [];
   const waterPolygons: OsmWay[] = [];
+  const coastlines: OsmWay[] = [];
 
   for (const way of ways) {
     if (way.tags.highway) {
       roads.push(way);
+    } else if (way.tags.natural === 'coastline') {
+      coastlines.push(way);
     } else if (way.tags.waterway) {
       waterWays.push(way);
     } else if (way.tags.natural === 'water' || way.tags.landuse === 'reservoir') {
@@ -72,7 +77,7 @@ export async function parseOsmPbf(path: string, bounds?: {
     }
   }
 
-  return { nodes, roads, waterWays, waterPolygons };
+  return { nodes, roads, waterWays, waterPolygons, coastlines };
 }
 
 export function wayToLatLonPoints(way: OsmWay, nodes: Map<number, OsmNode>): Array<{ lat: number; lon: number }> {

@@ -13,6 +13,7 @@ export interface OsmData {
     roads: OsmWay[];
     waterWays: OsmWay[];
     waterPolygons: OsmWay[];
+    coastlines: OsmWay[];
 }
 export declare function parseOsmPbf(path: string, bounds?: {
     minLat: number;

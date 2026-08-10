@@ -12,11 +12,18 @@ export const DEFAULT_PLANET_RADIUS = 6_371_000; // meters (Earth)
 export const OSM_MASK_SIZE = 256;
 
 export const CHUNK_MAGIC = 0x4348524b; // 'CHRK'
-export const CHUNK_VERSION = 1;
+/** Current encode version. Decoders accept 1 and 2. */
+export const CHUNK_VERSION = 2;
+export const CHUNK_VERSION_MIN = 1;
 
 export const CHUNK_FLAG_HAS_ROAD_MASK = 1 << 0;
 export const CHUNK_FLAG_HAS_WATER_MASK = 1 << 1;
 export const CHUNK_FLAG_IS_FLAT = 1 << 2;
+export const CHUNK_FLAG_HAS_COAST_VECTORS = 1 << 3;
+
+/** Coast polyline kinds stored in chunk coast section. */
+export const COAST_KIND_COASTLINE = 0;
+export const COAST_KIND_WATER_RING = 1;
 
 /** Cube face indices: +X, -X, +Y, -Y, +Z, -Z */
 export enum CubeFace {

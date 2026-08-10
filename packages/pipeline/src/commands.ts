@@ -13,6 +13,7 @@ import { join, resolve } from 'node:path';
 import { tryOpenDem, createProceduralDem } from './ingest/gdal-ingest.js';
 import { buildPyramid, buildBaselineEarth } from './ingest/tile-pyramid.js';
 import { parseOsmPbf } from './osm/osm-parser.js';
+import { extractCoastPolylines } from './osm/coast-vectors.js';
 import { rasterizeRoadMask, rasterizeWaterMask } from './osm/osm-rasterizer.js';
 import { importRegion, RegionImportOptions } from './fetch/region-import.js';
 
@@ -66,7 +67,7 @@ export async function runIngest(options: IngestOptions): Promise<void> {
   const dem = await tryOpenDem(options.demPath);
   const osm = await parseOsmPbf(options.osmPath, dem.bounds);
   console.log(
-    `OSM: ${osm.roads.length} roads, ${osm.waterWays.length} waterways, ${osm.waterPolygons.length} water polygons`,
+    `OSM: ${osm.roads.length} roads, ${osm.waterWays.length} waterways, ${osm.waterPolygons.length} water polygons, ${osm.coastlines.length} coastlines`,
   );
 
   const manifestPath = join(outDir, MANIFEST_FILENAME);
@@ -87,6 +88,7 @@ export async function runIngest(options: IngestOptions): Promise<void> {
             const chunk = decodeChunk(buf);
             const roadMask = rasterizeRoadMask(key, osm);
             const waterMask = rasterizeWaterMask(key, osm);
+            const coastPolylines = extractCoastPolylines(key, osm);
             const encoded = encodeChunk({
               key,
               heights: chunk.heights,
@@ -94,6 +96,7 @@ export async function runIngest(options: IngestOptions): Promise<void> {
               roughness: chunk.roughness,
               osmRoadMask: roadMask,
               osmWaterMask: waterMask,
+              coastPolylines,
             });
             await writeFile(path, encoded);
             updated++;

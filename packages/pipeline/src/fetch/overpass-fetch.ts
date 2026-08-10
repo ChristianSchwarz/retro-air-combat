@@ -13,6 +13,7 @@ const OVERPASS_QUERY = (b: RegionBounds) => {
 (
   way["highway"](${n.minLat},${n.minLon},${n.maxLat},${n.maxLon});
   way["natural"="water"](${n.minLat},${n.minLon},${n.maxLat},${n.maxLon});
+  way["natural"="coastline"](${n.minLat},${n.minLon},${n.maxLat},${n.maxLon});
   way["waterway"](${n.minLat},${n.minLon},${n.maxLat},${n.maxLon});
 );
 out body;
@@ -85,12 +86,14 @@ export function parseOverpassResponse(data: OverpassResponse): OsmData {
   const roads: OsmWay[] = [];
   const waterWays: OsmWay[] = [];
   const waterPolygons: OsmWay[] = [];
+  const coastlines: OsmWay[] = [];
 
   for (const way of ways) {
     if (way.tags.highway) roads.push(way);
+    else if (way.tags.natural === 'coastline') coastlines.push(way);
     else if (way.tags.waterway) waterWays.push(way);
     else if (way.tags.natural === 'water' || way.tags.landuse === 'reservoir') waterPolygons.push(way);
   }
 
-  return { nodes, roads, waterWays, waterPolygons };
+  return { nodes, roads, waterWays, waterPolygons, coastlines };
 }
