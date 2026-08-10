@@ -9,11 +9,14 @@ import {
   faceUvToDirection,
   findAdjacentLeafAlongEdge,
   meshGridSizeForDisplay,
+  remapCoastPolylines,
   sampleGridUv,
   snapMeshEdgesToNeighbors,
   snapMeshEdgesToWorldLine,
   tileBounds,
   tileKeyString,
+  triangulateGridWithCoasts,
+  type CoastPolyline,
   type NeighborEdgeInfo,
 } from '@retro/shared';
 import * as THREE from 'three';
@@ -113,13 +116,12 @@ export class GeometryPool {
       chunk,
       underFlatAncestor,
     });
-    ensurePatchGeometry(patch, gridSize);
 
     const bounds = tileBounds(key);
     const useSkirt = key.lod > 2 && key.lod < 4;
-    const vertCount = gridSize * gridSize;
-    const gridBaseDir = new Float32Array(vertCount * 3);
-    const gridSkirt = new Float32Array(vertCount);
+    const latticeVerts = gridSize * gridSize;
+    const gridBaseDir = new Float32Array(latticeVerts * 3);
+    const gridSkirt = new Float32Array(latticeVerts);
 
     for (let iy = 0; iy < gridSize; iy++) {
       for (let ix = 0; ix < gridSize; ix++) {
@@ -185,16 +187,32 @@ export class GeometryPool {
       }
     }
 
-    fillFlatShadedGeometry(
-      patch.geometry,
-      gridBaseDir,
-      gridSkirt,
-      heights,
-      gridSize,
-      PATCH_SIZE,
-      this.planetRadius,
-      heightScale,
-    );
+    const coasts = resolveCoastPolylines(chunk, key, sourceKey);
+    if (coasts.length === 0) {
+      ensurePatchGeometry(patch, gridSize);
+      fillFlatShadedGeometry(
+        patch.geometry,
+        gridBaseDir,
+        gridSkirt,
+        heights,
+        gridSize,
+        PATCH_SIZE,
+        this.planetRadius,
+        heightScale,
+      );
+    } else {
+      fillCoastAwareGeometry(
+        patch,
+        coasts,
+        key,
+        heights,
+        gridSize,
+        PATCH_SIZE,
+        this.planetRadius,
+        heightScale,
+        useSkirt,
+      );
+    }
 
     if (isTerrainMaterial(material)) {
       uploadHeightTexture(material, heights, PATCH_SIZE);
@@ -231,27 +249,148 @@ export class GeometryPool {
   }
 }
 
-function ensurePatchGeometry(patch: PatchMesh, gridSize: number): void {
+function resolveCoastPolylines(
+  chunk: DecodedChunk,
+  displayKey: TileKey,
+  sourceKey?: TileKey,
+): CoastPolyline[] {
+  const coasts = chunk.coastPolylines ?? [];
+  if (coasts.length === 0) return [];
+  const src = sourceKey ?? chunk.key;
+  if (tileKeyString(src) === tileKeyString(displayKey)) return coasts;
+  return remapCoastPolylines(coasts, src, displayKey);
+}
+
+function ensurePatchGeometry(patch: PatchMesh, gridSize: number, vertCount?: number): void {
+  const cells = Math.max(1, gridSize - 1);
+  const needed = vertCount ?? cells * cells * 6;
   const hasFlatLayout =
     patch.geometry.getAttribute('faceColor') != null && patch.geometry.getIndex() == null;
-  if (patch.gridSize === gridSize && hasFlatLayout) return;
+  const current = patch.geometry.getAttribute('baseDir')?.count ?? 0;
+  if (patch.gridSize === gridSize && hasFlatLayout && current === needed) return;
   patch.geometry.dispose();
-  patch.geometry = createPatchGeometry(gridSize);
+  patch.geometry = createPatchGeometry(gridSize, needed);
   patch.mesh.geometry = patch.geometry;
   patch.gridSize = gridSize;
 }
 
-function createPatchGeometry(gridSize: number): THREE.BufferGeometry {
+function createPatchGeometry(gridSize: number, vertCount?: number): THREE.BufferGeometry {
   const cells = Math.max(1, gridSize - 1);
-  // Non-indexed: 2 tris × 3 verts per cell so each face can own a solid color.
-  const vertCount = cells * cells * 6;
+  // Non-indexed: default 2 tris × 3 verts per cell so each face can own a solid color.
+  const count = vertCount ?? cells * cells * 6;
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3));
-  geometry.setAttribute('baseDir', new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3));
-  geometry.setAttribute('skirt', new THREE.BufferAttribute(new Float32Array(vertCount), 1));
-  geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(vertCount * 2), 2));
-  geometry.setAttribute('faceColor', new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3));
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  geometry.setAttribute('baseDir', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+  geometry.setAttribute('skirt', new THREE.BufferAttribute(new Float32Array(count), 1));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+  geometry.setAttribute('faceColor', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
   return geometry;
+}
+
+/**
+ * Cut coastline / water-ring breaklines into the adaptive grid and emit flat-shaded tris.
+ */
+function fillCoastAwareGeometry(
+  patch: PatchMesh,
+  coasts: CoastPolyline[],
+  key: TileKey,
+  heights: Float32Array,
+  gridSize: number,
+  heightSize: number,
+  planetRadiusKm: number,
+  heightScale: number,
+  useSkirt: boolean,
+): void {
+  const tris = triangulateGridWithCoasts(gridSize, coasts);
+  const vertCount = tris.length * 3;
+  ensurePatchGeometry(patch, gridSize, Math.max(vertCount, 6));
+  const geometry = patch.geometry;
+
+  const baseDir = geometry.getAttribute('baseDir') as THREE.BufferAttribute;
+  const skirt = geometry.getAttribute('skirt') as THREE.BufferAttribute;
+  const uv = geometry.getAttribute('uv') as THREE.BufferAttribute;
+  const faceColor = geometry.getAttribute('faceColor') as THREE.BufferAttribute;
+
+  // Shrink draw range if capacity > used.
+  geometry.setDrawRange(0, vertCount);
+
+  const bounds = tileBounds(key);
+  const du = bounds.uMax - bounds.uMin;
+  const dv = bounds.vMax - bounds.vMin;
+  const hLast = heightSize - 1;
+  const tmpN = new THREE.Vector3();
+  const tmpA = new THREE.Vector3();
+  const tmpB = new THREE.Vector3();
+  const tmpC = new THREE.Vector3();
+  let o = 0;
+
+  const sampleHeightUv = (tu: number, tv: number): number => {
+    const fx = Math.max(0, Math.min(1, tu)) * hLast;
+    const fy = Math.max(0, Math.min(1, tv)) * hLast;
+    return sampleHeightBilinear(heights, heightSize, fx, fy) * heightScale;
+  };
+
+  const dirAt = (tu: number, tv: number): { x: number; y: number; z: number } => {
+    const faceU = bounds.uMin + tu * du;
+    const faceV = bounds.vMin + tv * dv;
+    return faceUvToDirection(key.face, faceU, faceV);
+  };
+
+  const worldAt = (tu: number, tv: number, out: THREE.Vector3): void => {
+    const dir = dirAt(tu, tv);
+    const r = planetRadiusKm + sampleHeightUv(tu, tv) / 1000;
+    out.set(dir.x * r, dir.y * r, dir.z * r);
+  };
+
+  for (const tri of tris) {
+    worldAt(tri.a.u, tri.a.v, tmpA);
+    worldAt(tri.b.u, tri.b.v, tmpB);
+    worldAt(tri.c.u, tri.c.v, tmpC);
+    const e1x = tmpB.x - tmpA.x;
+    const e1y = tmpB.y - tmpA.y;
+    const e1z = tmpB.z - tmpA.z;
+    const e2x = tmpC.x - tmpA.x;
+    const e2y = tmpC.y - tmpA.y;
+    const e2z = tmpC.z - tmpA.z;
+    tmpN.set(e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x);
+    const cxw = (tmpA.x + tmpB.x + tmpC.x) / 3;
+    const cyw = (tmpA.y + tmpB.y + tmpC.y) / 3;
+    const czw = (tmpA.z + tmpB.z + tmpC.z) / 3;
+    if (tmpN.x * cxw + tmpN.y * cyw + tmpN.z * czw < 0) tmpN.negate();
+
+    const faceH = tri.isWater
+      ? 0
+      : (sampleHeightUv(tri.a.u, tri.a.v) +
+          sampleHeightUv(tri.b.u, tri.b.v) +
+          sampleHeightUv(tri.c.u, tri.c.v)) /
+        3;
+    const lit = shadeWithSun(elevationBandColor(faceH), tmpN);
+
+    for (const p of [tri.a, tri.b, tri.c]) {
+      const dir = dirAt(p.u, p.v);
+      baseDir.setXYZ(o, dir.x, dir.y, dir.z);
+      const onEdge =
+        useSkirt && (p.u <= 1e-5 || p.u >= 1 - 1e-5 || p.v <= 1e-5 || p.v >= 1 - 1e-5);
+      skirt.setX(o, onEdge ? 1 : 0);
+      uv.setXY(o, p.u, p.v);
+      faceColor.setXYZ(o, lit.r, lit.g, lit.b);
+      o++;
+    }
+  }
+
+  // Clear unused capacity so stale verts don't flash if drawRange is ignored.
+  for (; o < baseDir.count; o++) {
+    baseDir.setXYZ(o, 0, 1, 0);
+    skirt.setX(o, 0);
+    uv.setXY(o, 0, 0);
+    faceColor.setXYZ(o, 0, 0, 0);
+  }
+
+  baseDir.needsUpdate = true;
+  skirt.needsUpdate = true;
+  uv.needsUpdate = true;
+  faceColor.needsUpdate = true;
+  geometry.computeBoundingSphere();
 }
 
 /**
@@ -335,6 +474,7 @@ function fillFlatShadedGeometry(
     }
   }
 
+  geometry.setDrawRange(0, o);
   baseDir.needsUpdate = true;
   skirt.needsUpdate = true;
   uv.needsUpdate = true;

@@ -1,15 +1,27 @@
 import {
+  CHUNK_FLAG_HAS_COAST_VECTORS,
   CHUNK_FLAG_HAS_ROAD_MASK,
   CHUNK_FLAG_HAS_WATER_MASK,
   CHUNK_FLAG_IS_FLAT,
   CHUNK_MAGIC,
   CHUNK_VERSION,
+  CHUNK_VERSION_MIN,
+  COAST_KIND_COASTLINE,
+  COAST_KIND_WATER_RING,
   CubeFace,
   OSM_MASK_SIZE,
   PATCH_SIZE,
   PATCH_VERTS,
   TileKey,
 } from '../constants.js';
+
+export type CoastKind = 'coastline' | 'waterRing';
+
+export interface CoastPolyline {
+  kind: CoastKind;
+  /** Tile-local UV pairs [u0,v0,u1,v1,...]. */
+  points: Float32Array;
+}
 
 export interface ChunkHeader {
   magic: number;
@@ -32,6 +44,7 @@ export interface DecodedChunk {
   roughness: Uint8Array;
   osmRoadMask: Uint8Array | null;
   osmWaterMask: Uint8Array | null;
+  coastPolylines: CoastPolyline[];
 }
 
 const HEADER_SIZE = 24;
@@ -48,16 +61,20 @@ export function encodeChunk(data: {
   roughness: Uint8Array;
   osmRoadMask?: Uint8Array | null;
   osmWaterMask?: Uint8Array | null;
+  coastPolylines?: CoastPolyline[];
   edgeHeights?: Float32Array[];
   /** Mark tile as flat (skip finer LOD children in pyramid). */
   isFlat?: boolean;
 }): Buffer {
   const hasRoad = data.osmRoadMask != null;
   const hasWater = data.osmWaterMask != null;
+  const coasts = data.coastPolylines ?? [];
+  const hasCoast = coasts.length > 0;
   let flags = 0;
   if (hasRoad) flags |= CHUNK_FLAG_HAS_ROAD_MASK;
   if (hasWater) flags |= CHUNK_FLAG_HAS_WATER_MASK;
   if (data.isFlat) flags |= CHUNK_FLAG_IS_FLAT;
+  if (hasCoast) flags |= CHUNK_FLAG_HAS_COAST_VECTORS;
 
   let minHeight = Infinity;
   let maxHeight = -Infinity;
@@ -68,6 +85,7 @@ export function encodeChunk(data: {
   }
 
   const edges = data.edgeHeights ?? computeEdgeHeights(data.heights);
+  const coastBytes = hasCoast ? measureCoastSection(coasts) : 0;
   const totalSize =
     HEADER_SIZE +
     HEIGHT_BYTES +
@@ -75,7 +93,8 @@ export function encodeChunk(data: {
     ROUGHNESS_BYTES +
     EDGE_BYTES +
     (hasRoad ? OSM_MASK_BYTES : 0) +
-    (hasWater ? OSM_MASK_BYTES : 0);
+    (hasWater ? OSM_MASK_BYTES : 0) +
+    coastBytes;
 
   const buf = Buffer.alloc(totalSize);
   let offset = 0;
@@ -121,6 +140,9 @@ export function encodeChunk(data: {
     buf.set(data.osmWaterMask, offset);
     offset += OSM_MASK_BYTES;
   }
+  if (hasCoast) {
+    offset = writeCoastSection(buf, offset, coasts);
+  }
 
   return buf;
 }
@@ -138,7 +160,7 @@ export function decodeChunk(buffer: ArrayBuffer | Buffer): DecodedChunk {
   }
 
   const version = view.getUint16(4, true);
-  if (version !== CHUNK_VERSION) {
+  if (version < CHUNK_VERSION_MIN || version > CHUNK_VERSION) {
     throw new Error(`Unsupported chunk version: ${version}`);
   }
 
@@ -177,6 +199,13 @@ export function decodeChunk(buffer: ArrayBuffer | Buffer): DecodedChunk {
     offset += OSM_MASK_BYTES;
   }
 
+  let coastPolylines: CoastPolyline[] = [];
+  if (version >= 2 && flags & CHUNK_FLAG_HAS_COAST_VECTORS) {
+    const parsed = readCoastSection(view, offset);
+    coastPolylines = parsed.polylines;
+    offset = parsed.offset;
+  }
+
   return {
     key: { face, lod, x, y },
     header: {
@@ -196,7 +225,64 @@ export function decodeChunk(buffer: ArrayBuffer | Buffer): DecodedChunk {
     roughness,
     osmRoadMask: osmRoadMask ? new Uint8Array(osmRoadMask) : null,
     osmWaterMask: osmWaterMask ? new Uint8Array(osmWaterMask) : null,
+    coastPolylines,
   };
+}
+
+function measureCoastSection(coasts: CoastPolyline[]): number {
+  let size = 2; // polylineCount
+  for (const c of coasts) {
+    const n = Math.floor(c.points.length / 2);
+    size += 1 + 2 + n * 8; // kind + pointCount + u,v floats
+  }
+  return size;
+}
+
+function writeCoastSection(buf: Buffer, offset: number, coasts: CoastPolyline[]): number {
+  buf.writeUInt16LE(coasts.length, offset);
+  offset += 2;
+  for (const c of coasts) {
+    const kind = c.kind === 'waterRing' ? COAST_KIND_WATER_RING : COAST_KIND_COASTLINE;
+    const n = Math.floor(c.points.length / 2);
+    buf.writeUInt8(kind, offset);
+    offset += 1;
+    buf.writeUInt16LE(n, offset);
+    offset += 2;
+    for (let i = 0; i < n; i++) {
+      buf.writeFloatLE(c.points[i * 2], offset);
+      offset += 4;
+      buf.writeFloatLE(c.points[i * 2 + 1], offset);
+      offset += 4;
+    }
+  }
+  return offset;
+}
+
+function readCoastSection(
+  view: DataView,
+  offset: number,
+): { polylines: CoastPolyline[]; offset: number } {
+  const count = view.getUint16(offset, true);
+  offset += 2;
+  const polylines: CoastPolyline[] = [];
+  for (let i = 0; i < count; i++) {
+    const kindByte = view.getUint8(offset);
+    offset += 1;
+    const n = view.getUint16(offset, true);
+    offset += 2;
+    const points = new Float32Array(n * 2);
+    for (let p = 0; p < n; p++) {
+      points[p * 2] = view.getFloat32(offset, true);
+      offset += 4;
+      points[p * 2 + 1] = view.getFloat32(offset, true);
+      offset += 4;
+    }
+    polylines.push({
+      kind: kindByte === COAST_KIND_WATER_RING ? 'waterRing' : 'coastline',
+      points,
+    });
+  }
+  return { polylines, offset };
 }
 
 export function computeNormals(heights: Float32Array, gridSize: number): Int16Array {
