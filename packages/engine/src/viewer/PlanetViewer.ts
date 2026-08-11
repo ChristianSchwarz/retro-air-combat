@@ -6,12 +6,14 @@ import {
   PATCH_SIZE,
   RegionBounds,
   TileKey,
+  findAdjacentLeafAlongEdge,
   latLonToDirection,
   meshGridSizeForDisplay,
   regionCenter,
   stitchSameLodEdges,
   tileKeyString,
   worldToLatLonAlt,
+  type TileEdge,
 } from '@retro/shared';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -21,6 +23,13 @@ import { createTerrainMaterial, disposeTerrainMaterial, isTerrainMaterial, lodLe
 
 /** Render planets in kilometers so GPU float32 vertex precision stays stable. */
 const SCENE_SCALE = 1000;
+/** LOD traverse + mesh sync at most ~20 Hz — per-orbit-frame updates hitch. */
+const LOD_UPDATE_MS = 48;
+/** Coast snap + flat fill is expensive; spread rebuilds across frames. */
+const MAX_MESH_REBUILDS_PER_FRAME = 3;
+/** Limit how many new leaves become active in one sync. */
+const MAX_ACTIVATIONS_PER_FRAME = 2;
+const TILE_EDGES: TileEdge[] = ['west', 'east', 'north', 'south'];
 
 function toScene(meters: number): number {
   return meters / SCENE_SCALE;
@@ -99,11 +108,12 @@ export class PlanetViewer {
   private displayedFps = 0;
   private statusAccumMs = 0;
   private lodUpdateAccumMs = 0;
-  /** True when active leaf set or mesh params require a stitch/geometry rebuild. */
+  /** True when editor params require rebuilding every active patch. */
   private meshNeedsStitch = false;
+  /** Patch ids waiting for stitched geometry rebuild. */
+  private readonly geometryRebuildQueue: string[] = [];
+  private readonly geometryRebuildQueued = new Set<string>();
   private lastWireframe = false;
-  private readonly lastLodCamPos = new THREE.Vector3();
-  private readonly lastLodCamQuat = new THREE.Quaternion();
   private readonly keyToMaterial = new Map<string, TerrainMaterial>();
   private readonly cacheBaseUrl: string;
 
@@ -335,13 +345,43 @@ export class PlanetViewer {
 
   private refreshActivePatchGeometry(): void {
     if (!this.quadtree) return;
-    this.refreshEdgeStitch();
     this.meshNeedsStitch = false;
+    this.enqueueGeometryRebuilds(this.activeSlots.keys());
+    this.drainGeometryRebuilds(Infinity);
   }
 
-  /** Re-upload height maps with edge snapping once all neighbor grid sizes are known. */
-  private refreshEdgeStitch(): void {
-    if (!this.quadtree || this.activeSlots.size === 0) return;
+  private enqueueGeometryRebuilds(ids: Iterable<string>): void {
+    for (const id of ids) {
+      if (!this.activeSlots.has(id) || this.geometryRebuildQueued.has(id)) continue;
+      this.geometryRebuildQueued.add(id);
+      this.geometryRebuildQueue.push(id);
+    }
+  }
+
+  private enqueueDirtyNeighbors(changedIds: Iterable<string>): void {
+    if (!this.quadtree) return;
+    const leaves = this.quadtree.desiredLeaves;
+    const dirty = new Set<string>();
+    for (const id of changedIds) {
+      if (this.activeSlots.has(id)) dirty.add(id);
+      const key = parseTileKeyFromString(id);
+      for (const edge of TILE_EDGES) {
+        const neighbor = findAdjacentLeafAlongEdge(key, edge, leaves);
+        if (neighbor && this.activeSlots.has(neighbor)) dirty.add(neighbor);
+      }
+    }
+    this.enqueueGeometryRebuilds(dirty);
+  }
+
+  /**
+   * Rebuild a budgeted number of queued patches with edge stitch + coast snap.
+   * Spreads hitchy CPU work across frames while the camera moves.
+   */
+  private drainGeometryRebuilds(maxPatches = MAX_MESH_REBUILDS_PER_FRAME): void {
+    if (!this.quadtree || this.geometryRebuildQueue.length === 0 || this.activeSlots.size === 0) {
+      return;
+    }
+
     const leaves = this.quadtree.desiredLeaves;
     const heightsById = new Map<string, Float32Array>();
     const meshGridSizeById = new Map<string, number>();
@@ -370,10 +410,16 @@ export class PlanetViewer {
     }
 
     stitchSameLodEdges(leaves, meshGridSizeById, heightsById, PATCH_SIZE);
-
     const stitchContext = { leaves, meshGridSizeById, heightsById };
-    for (const [id, slot] of this.activeSlots) {
+
+    let rebuilt = 0;
+    while (this.geometryRebuildQueue.length > 0 && rebuilt < maxPatches) {
+      const id = this.geometryRebuildQueue.shift()!;
+      this.geometryRebuildQueued.delete(id);
+      const slot = this.activeSlots.get(id);
+      if (slot === undefined) continue;
       this.updateActivePatch(id, slot, stitchContext);
+      rebuilt++;
     }
   }
 
@@ -415,6 +461,9 @@ export class PlanetViewer {
     }
     this.quadtree = null;
     this.manifest = null;
+    this.geometryRebuildQueue.length = 0;
+    this.geometryRebuildQueued.clear();
+    this.meshNeedsStitch = false;
     this.fallbackGlobe.visible = true;
   }
 
@@ -445,12 +494,14 @@ export class PlanetViewer {
 
   private syncActiveMeshes(): void {
     if (!this.quadtree) return;
-    let topologyChanged = false;
+    const changedIds: string[] = [];
+    let activations = 0;
 
     // Activate replacements first, then drop coverage only when the new LOD is shown.
     for (const id of this.quadtree.desiredLeaves) {
       if (this.activeSlots.has(id)) continue;
       if (!this.canActivateDesiredLeaf(id)) continue;
+      if (activations >= MAX_ACTIVATIONS_PER_FRAME) break;
 
       const displayKey = parseTileKeyFromString(id);
       const chunk = this.quadtree.getChunk(displayKey);
@@ -479,24 +530,28 @@ export class PlanetViewer {
         this.keyToMaterial.set(id, material);
       }
 
+      // Immediate unstitched paint, then budgeted restitch of self + neighbors.
       const sourceKey = this.quadtree.getSourceKey(displayKey);
       this.attachChunkToPatch(patch, displayKey, chunk, sourceKey, material);
       this.activeSlots.set(id, patch.slot);
-      topologyChanged = true;
+      changedIds.push(id);
+      activations++;
     }
 
     for (const id of [...this.activeSlots.keys()]) {
       if (this.quadtree.desiredLeaves.has(id)) continue;
       if (!this.canEvictActiveLeaf(id)) continue;
       this.onTileEvicted(parseTileKeyFromString(id));
-      topologyChanged = true;
+      changedIds.push(id);
     }
 
     this.fallbackGlobe.visible = this.activeSlots.size === 0;
 
-    if (topologyChanged || this.meshNeedsStitch) {
-      this.refreshEdgeStitch();
+    if (this.meshNeedsStitch) {
       this.meshNeedsStitch = false;
+      this.enqueueGeometryRebuilds(this.activeSlots.keys());
+    } else if (changedIds.length > 0) {
+      this.enqueueDirtyNeighbors(changedIds);
     }
   }
 
@@ -563,18 +618,14 @@ export class PlanetViewer {
       this.quadtree.config.flatThresholdM = this.editorState.flatThresholdM;
       this.quadtree.config.restrictedQuadtree = this.editorState.restrictedQuadtree;
 
-      // LOD traverse is expensive at Detail=1; skip when the camera is effectively still.
+      // Always throttle LOD — orbiting used to hit this every frame and hitch.
       this.lodUpdateAccumMs += performance.now() - this.lastFrameTime;
-      const camMoved =
-        this.camera.position.distanceToSquared(this.lastLodCamPos) > 1e-6 ||
-        1 - Math.abs(this.camera.quaternion.dot(this.lastLodCamQuat)) > 1e-8;
-      if (camMoved || this.meshNeedsStitch || this.lodUpdateAccumMs >= 50) {
+      if (this.lodUpdateAccumMs >= LOD_UPDATE_MS || this.meshNeedsStitch) {
         this.lodUpdateAccumMs = 0;
-        this.lastLodCamPos.copy(this.camera.position);
-        this.lastLodCamQuat.copy(this.camera.quaternion);
         this.quadtree.update(this.camera, this.renderer.domElement.clientHeight);
         this.syncActiveMeshes();
       }
+      this.drainGeometryRebuilds();
       this.updateDebugOverlay();
     }
 

@@ -8,28 +8,18 @@ import { OsmData, wayToLatLonPoints } from './osm-parser.js';
 
 export type { CoastPolyline };
 
-const DENSIFY_STEP = 1 / 48;
-
 /**
- * Project OSM coastlines + water polygon rings into tile-local UV polylines,
- * clipped to the unit square and densified for mesh cutting.
+ * Project OSM coastlines into tile-local UV polylines for mesh snap/paint.
+ * Water polygons stay on the raster mask — including them as rings tanks mesh CPU.
  */
 export function extractCoastPolylines(key: TileKey, osm: OsmData): CoastPolyline[] {
   const out: CoastPolyline[] = [];
 
   for (const way of osm.coastlines) {
     const geo = wayToLatLonPoints(way, osm.nodes);
-    const clipped = projectAndClip(key, geo, false);
+    const clipped = projectAndClip(key, geo);
     for (const poly of clipped) {
       if (poly.length >= 4) out.push({ kind: 'coastline', points: poly });
-    }
-  }
-
-  for (const way of osm.waterPolygons) {
-    const geo = wayToLatLonPoints(way, osm.nodes);
-    const clipped = projectAndClip(key, geo, true);
-    for (const poly of clipped) {
-      if (poly.length >= 6) out.push({ kind: 'waterRing', points: poly });
     }
   }
 
@@ -39,7 +29,6 @@ export function extractCoastPolylines(key: TileKey, osm: OsmData): CoastPolyline
 function projectAndClip(
   key: TileKey,
   geo: Array<{ lat: number; lon: number }>,
-  closed: boolean,
 ): Float32Array[] {
   if (geo.length < 2) return [];
   const bounds = tileBounds(key);
@@ -58,14 +47,6 @@ function projectAndClip(
       u: (u - bounds.uMin) / du,
       v: (v - bounds.vMin) / dv,
     });
-  }
-
-  if (closed && facePts.length >= 3) {
-    const first = facePts[0];
-    const last = facePts[facePts.length - 1];
-    if (first && last && (first.u !== last.u || first.v !== last.v)) {
-      facePts.push({ u: first.u, v: first.v });
-    }
   }
 
   const chains: Array<Array<{ u: number; v: number }>> = [];
@@ -94,29 +75,21 @@ function projectAndClip(
         chains.push(current);
         current = [c0, c1];
       } else {
-        current.push(c1);
+        // Drop micro-segments; keep original OSM density (no densify).
+        if (Math.hypot(last.u - c1.u, last.v - c1.v) > 1e-5) current.push(c1);
       }
     }
   }
   if (current.length >= 2) chains.push(current);
 
-  return chains.map((chain) => densifyChain(chain));
-}
-
-function densifyChain(chain: Array<{ u: number; v: number }>): Float32Array {
-  const out: number[] = [];
-  out.push(chain[0].u, chain[0].v);
-  for (let i = 1; i < chain.length; i++) {
-    const a = chain[i - 1];
-    const b = chain[i];
-    const dist = Math.hypot(b.u - a.u, b.v - a.v);
-    const steps = Math.max(1, Math.ceil(dist / DENSIFY_STEP));
-    for (let s = 1; s <= steps; s++) {
-      const t = s / steps;
-      out.push(a.u + (b.u - a.u) * t, a.v + (b.v - a.v) * t);
+  return chains.map((chain) => {
+    const out = new Float32Array(chain.length * 2);
+    for (let i = 0; i < chain.length; i++) {
+      out[i * 2] = chain[i].u;
+      out[i * 2 + 1] = chain[i].v;
     }
-  }
-  return new Float32Array(out);
+    return out;
+  });
 }
 
 /** Liang-Barsky clip of segment to [0,1]². */

@@ -4,9 +4,9 @@ import {
   classifyPoint,
   clipSegmentToRect,
   pointInRing,
+  prepareCoastlinesForMesh,
   remapCoastPolylines,
-  snapPointToGridBorder,
-  triangulateGridWithCoasts,
+  snapGridUvsToCoasts,
 } from './coast-mesh.js';
 
 describe('coast-mesh', () => {
@@ -35,25 +35,40 @@ describe('coast-mesh', () => {
     expect(classifyPoint(0.5, 0.75, [], coasts)).toBe(false);
   });
 
-  it('splits a cell with a diagonal coastline into land and water tris', () => {
+  it('snaps interior grid verts onto a nearby coastline', () => {
     const coasts = [
       {
         kind: 'coastline' as const,
-        points: new Float32Array([0, 0, 1, 1]),
+        points: new Float32Array([0, 0.5, 1, 0.5]),
       },
     ];
-    const tris = triangulateGridWithCoasts(2, coasts);
-    expect(tris.length).toBeGreaterThanOrEqual(2);
-    const water = tris.filter((t) => t.isWater);
-    const land = tris.filter((t) => !t.isWater);
-    expect(water.length).toBeGreaterThan(0);
-    expect(land.length).toBeGreaterThan(0);
+    const { uvs, snapped } = snapGridUvsToCoasts(5, coasts);
+    // Center vert (2,2) starts at (0.5,0.5) — already on line.
+    const c = (2 * 5 + 2) * 2;
+    expect(uvs[c + 1]).toBeCloseTo(0.5, 5);
+
+    // Vert (2,1) at (0.5, 0.25) is within one cell of v=0.5 on a 5-grid (cell=0.25).
+    const nearIdx = 1 * 5 + 2;
+    const near = nearIdx * 2;
+    expect(uvs[near]).toBeCloseTo(0.5, 5);
+    expect(uvs[near + 1]).toBeCloseTo(0.5, 5);
+    expect(snapped[nearIdx]).toBe(1);
+
+    // Border verts stay fixed.
+    const border = (0 * 5 + 2) * 2;
+    expect(uvs[border]).toBeCloseTo(0.5, 5);
+    expect(uvs[border + 1]).toBeCloseTo(0, 5);
+    expect(snapped[0 * 5 + 2]).toBe(0);
   });
 
-  it('snaps border points to the mesh grid', () => {
-    const p = snapPointToGridBorder({ u: 0, v: 0.37 }, 0, 0, 1 / 4, 1 / 4, 4);
-    expect(p.u).toBe(0);
-    expect(p.v).toBeCloseTo(0.25, 5);
+  it('drops water rings and caps coastline segment count for mesh use', () => {
+    const coasts = [
+      { kind: 'waterRing' as const, points: new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]) },
+      { kind: 'coastline' as const, points: new Float32Array([0, 0.5, 1, 0.5]) },
+    ];
+    const prepared = prepareCoastlinesForMesh(coasts);
+    expect(prepared).toHaveLength(1);
+    expect(prepared[0].kind).toBe('coastline');
   });
 
   it('remaps coast UV from parent tile into a child', () => {
@@ -61,9 +76,8 @@ describe('coast-mesh', () => {
     const child = { face: CubeFace.PosZ, lod: 2, x: 0, y: 0 };
     const coasts = [
       {
-        kind: 'waterRing' as const,
-        // Parent UV covering the SW child quadrant roughly
-        points: new Float32Array([0.1, 0.1, 0.4, 0.1, 0.4, 0.4, 0.1, 0.4, 0.1, 0.1]),
+        kind: 'coastline' as const,
+        points: new Float32Array([0.1, 0.1, 0.4, 0.1, 0.4, 0.4]),
       },
     ];
     const remapped = remapCoastPolylines(coasts, parent, child);

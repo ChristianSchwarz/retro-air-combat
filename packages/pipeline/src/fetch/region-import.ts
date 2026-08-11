@@ -131,7 +131,6 @@ export async function importRegion(options: RegionImportOptions): Promise<{
       const total = Math.max(1, result.tileCount);
       for (const face of result.faces) {
         for (let lod = 0; lod <= maxLod; lod++) {
-<<<<<<< HEAD
           for (const key of tilesIntersectingRegionAtLod(face, lod, bounds)) {
             const path = tilePath(outDir, key);
             try {
@@ -139,6 +138,7 @@ export async function importRegion(options: RegionImportOptions): Promise<{
               const chunk = decodeChunk(buf);
               const roadMask = rasterizeRoadMask(key, osm);
               const waterMask = rasterizeWaterMask(key, osm);
+              const coastPolylines = extractCoastPolylines(key, osm);
               await writeFile(
                 path,
                 encodeChunk({
@@ -148,6 +148,7 @@ export async function importRegion(options: RegionImportOptions): Promise<{
                   roughness: chunk.roughness,
                   osmRoadMask: roadMask,
                   osmWaterMask: waterMask,
+                  coastPolylines,
                 }),
               );
               updated++;
@@ -158,41 +159,6 @@ export async function importRegion(options: RegionImportOptions): Promise<{
                   message: `${updated}/${total} tiles`,
                   regionId,
                 });
-=======
-          const count = 1 << lod;
-          for (let x = 0; x < count; x++) {
-            for (let y = 0; y < count; y++) {
-              const key = { face, lod, x, y };
-              const path = tilePath(outDir, key);
-              try {
-                const buf = await readFile(path);
-                const chunk = decodeChunk(buf);
-                const roadMask = rasterizeRoadMask(key, osm);
-                const waterMask = rasterizeWaterMask(key, osm);
-                const coastPolylines = extractCoastPolylines(key, osm);
-                await writeFile(
-                  path,
-                  encodeChunk({
-                    key,
-                    heights: chunk.heights,
-                    normals: chunk.normals,
-                    roughness: chunk.roughness,
-                    osmRoadMask: roadMask,
-                    osmWaterMask: waterMask,
-                    coastPolylines,
-                  }),
-                );
-                updated++;
-                if (updated % 20 === 0) {
-                  report(options.onProgress, {
-                    stage: 'rasterizing_osm',
-                    progress: 0.75 + (updated / total) * 0.2,
-                    regionId,
-                  });
-                }
-              } catch {
-                // tile not written (outside region)
->>>>>>> 46e9f757676eacadc601d54e1c24b365a0fb4ea2
               }
             } catch {
               // tile not written (outside region / compressed away)
