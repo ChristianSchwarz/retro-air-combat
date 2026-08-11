@@ -101,13 +101,14 @@ export function prepareCoastlinesForMesh(coasts: CoastPolyline[]): CoastPolyline
 }
 
 /**
- * Snap adaptive-grid UV verts onto nearby coastline segments.
- * Keeps the regular lattice topology; tile-border verts stay fixed for LOD stitch.
+ * Snap adaptive-grid UV verts onto nearby coastline segments so the terrain
+ * lattice meets the vectors. Border verts may slide along the tile edge
+ * (U or V stays locked) so LOD stitch remains valid.
  */
 export function snapGridUvsToCoasts(gridSize: number, coasts: CoastPolyline[]): CoastSnapResult {
   const gLast = Math.max(1, gridSize - 1);
   const cell = 1 / gLast;
-  const snapRadius = cell * 1.01;
+  const snapRadius = cell * 1.35;
   const snapR2 = snapRadius * snapRadius;
   const uvs = new Float32Array(gridSize * gridSize * 2);
   const snapped = new Uint8Array(gridSize * gridSize);
@@ -117,13 +118,17 @@ export function snapGridUvsToCoasts(gridSize: number, coasts: CoastPolyline[]): 
     for (let ix = 0; ix < gridSize; ix++) {
       let u = ix / gLast;
       let v = iy / gLast;
-      const onBorder = ix === 0 || iy === 0 || ix === gLast || iy === gLast;
+      const onUBorder = ix === 0 || ix === gLast;
+      const onVBorder = iy === 0 || iy === gLast;
       const idx = iy * gridSize + ix;
-      if (!onBorder && index.count > 0) {
+      if (index.count > 0) {
         const hit = nearestOnIndex(u, v, index);
         if (hit && hit.dist2 <= snapR2) {
           u = hit.u;
           v = hit.v;
+          // Keep border verts on the shared tile edge; allow sliding along it.
+          if (onUBorder) u = ix === 0 ? 0 : 1;
+          if (onVBorder) v = iy === 0 ? 0 : 1;
           snapped[idx] = 1;
         }
       }
@@ -165,6 +170,42 @@ export function isWaterAtUvIndexed(
   maskSize = 256,
 ): boolean {
   if (waterMask && sampleMask(waterMask, maskSize, u, v)) return true;
+  if (index.count === 0) return false;
+  return nearestOnIndex(u, v, index)?.waterRight ?? false;
+}
+
+/**
+ * Force ocean (coastline water-side) + a thin shoreline band to 0 m.
+ * Inland water from the OSM mask keeps its DEM height.
+ */
+export function flattenSeaAndCoastHeights(
+  heights: Float32Array,
+  heightSize: number,
+  coasts: CoastPolyline[],
+): Float32Array {
+  const index = buildCoastQuery(coasts);
+  if (index.count === 0) return heights;
+  const out = heights.slice();
+  const last = Math.max(1, heightSize - 1);
+  // Thin band on the coast line itself (not inland) so shore verts sit at 0 m.
+  const shoreR2 = (0.6 / last) * (0.6 / last);
+  for (let iy = 0; iy < heightSize; iy++) {
+    for (let ix = 0; ix < heightSize; ix++) {
+      const u = ix / last;
+      const v = iy / last;
+      const hit = nearestOnIndex(u, v, index);
+      if (!hit) continue;
+      // Ocean side of OSM coastline + the coastline strip → sea level.
+      if (hit.waterRight || hit.dist2 <= shoreR2) {
+        out[iy * heightSize + ix] = 0;
+      }
+    }
+  }
+  return out;
+}
+
+/** True when UV is on the ocean side of a coastline (ignores inland water masks). */
+export function isOceanAtUvIndexed(u: number, v: number, index: CoastSegmentIndex): boolean {
   if (index.count === 0) return false;
   return nearestOnIndex(u, v, index)?.waterRight ?? false;
 }

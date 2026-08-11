@@ -3,6 +3,7 @@ import { CubeFace } from '../constants.js';
 import {
   classifyPoint,
   clipSegmentToRect,
+  flattenSeaAndCoastHeights,
   pointInRing,
   prepareCoastlinesForMesh,
   remapCoastPolylines,
@@ -54,11 +55,33 @@ describe('coast-mesh', () => {
     expect(uvs[near + 1]).toBeCloseTo(0.5, 5);
     expect(snapped[nearIdx]).toBe(1);
 
-    // Border verts stay fixed.
-    const border = (0 * 5 + 2) * 2;
-    expect(uvs[border]).toBeCloseTo(0.5, 5);
-    expect(uvs[border + 1]).toBeCloseTo(0, 5);
-    expect(snapped[0 * 5 + 2]).toBe(0);
+    // Border vert on the coastline may slide along the tile edge onto it.
+    const westOnCoast = 2 * 5 + 0;
+    expect(uvs[westOnCoast * 2]).toBeCloseTo(0, 5);
+    expect(uvs[westOnCoast * 2 + 1]).toBeCloseTo(0.5, 5);
+    expect(snapped[westOnCoast]).toBe(1);
+
+    // Far border vert (bottom) stays off the coast.
+    const bottom = 0 * 5 + 2;
+    expect(uvs[bottom * 2 + 1]).toBeCloseTo(0, 5);
+    expect(snapped[bottom]).toBe(0);
+  });
+
+  it('flattens water-side DEM samples to sea level', () => {
+    const coasts = [
+      {
+        kind: 'coastline' as const,
+        points: new Float32Array([0, 0.5, 1, 0.5]),
+      },
+    ];
+    const size = 5;
+    const heights = new Float32Array(size * size).fill(120);
+    const flat = flattenSeaAndCoastHeights(heights, size, coasts);
+    // Below coastline (v=0.25) is ocean → 0; above (v=0.75) stays land DEM.
+    expect(flat[1 * size + 2]).toBe(0);
+    expect(flat[3 * size + 2]).toBe(120);
+    // On the shoreline band → 0.
+    expect(flat[2 * size + 2]).toBe(0);
   });
 
   it('drops water rings and caps coastline segment count for mesh use', () => {

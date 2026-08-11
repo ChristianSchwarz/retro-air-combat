@@ -160,7 +160,7 @@ body,
   font-family: system-ui, sans-serif;
 }
 
-/* OSM 50×50 km region picker */
+/* OSM region picker */
 .map-picker-overlay {
   position: fixed;
   inset: 0;
@@ -254,7 +254,8 @@ body,
   min-width: 160px;
 }
 
-.map-picker-field input.map-picker-lod {
+.map-picker-field input.map-picker-lod,
+.map-picker-field input.map-picker-size {
   min-width: 72px;
   width: 72px;
 }

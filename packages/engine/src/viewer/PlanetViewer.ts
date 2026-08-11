@@ -132,14 +132,15 @@ export class PlanetViewer {
     this.camera = new THREE.PerspectiveCamera(
       60,
       options.container.clientWidth / options.container.clientHeight,
-      0.01,
+      1e-4,
       100_000,
     );
     this.camera.position.set(0, 0, toScene(9_556_500));
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
-    this.controls.minDistance = toScene(2_000);
+    // No practical min zoom — allow camera down to the surface / into detail.
+    this.controls.minDistance = 0;
     this.controls.maxDistance = toScene(50_000_000);
 
     this.terrainMaterial = createTerrainMaterial({ planetRadius: this.scenePlanetRadius });
@@ -197,7 +198,7 @@ export class PlanetViewer {
       this.onTileLoaded(displayKey, chunk, sourceKey);
     };
 
-    this.controls.minDistance = toScene(2_000);
+    this.controls.minDistance = 0;
     if (options?.flyTo !== false && this.manifest.bounds && this.manifest.coverage === 'regional') {
       this.flyToRegion(this.manifest.bounds);
     } else if (!this.manifest.bounds) {

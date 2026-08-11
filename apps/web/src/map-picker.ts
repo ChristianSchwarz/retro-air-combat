@@ -9,13 +9,30 @@ import {
   formatRegionLocation,
 } from './import.js';
 
-const REGION_SIZE_KM = 50;
+const DEFAULT_REGION_SIZE_KM = 50;
+const MIN_REGION_SIZE_KM = 10;
+const MAX_REGION_SIZE_KM = 200;
 const METERS_PER_DEG_LAT = 111_320;
+
+export { DEFAULT_REGION_SIZE_KM, MIN_REGION_SIZE_KM, MAX_REGION_SIZE_KM };
+
+export function clampRegionSizeKm(sizeKm: number): number {
+  return Math.max(MIN_REGION_SIZE_KM, Math.min(MAX_REGION_SIZE_KM, Math.round(sizeKm)));
+}
+
+/** Approximate square side length (km) from an existing bbox. */
+export function estimateSizeKmFromBounds(bounds: RegionBounds): number {
+  const center = regionCenter(bounds);
+  const latKm = ((bounds.maxLat - bounds.minLat) * METERS_PER_DEG_LAT) / 1000;
+  const cosLat = Math.cos((center.lat * Math.PI) / 180);
+  const lonKm = ((bounds.maxLon - bounds.minLon) * METERS_PER_DEG_LAT * Math.max(0.01, Math.abs(cosLat))) / 1000;
+  return clampRegionSizeKm((latKm + lonKm) / 2);
+}
 
 export function boundsFromCenterKm(
   lat: number,
   lon: number,
-  sizeKm = REGION_SIZE_KM,
+  sizeKm = DEFAULT_REGION_SIZE_KM,
 ): RegionBounds {
   const halfLat = (sizeKm * 500) / METERS_PER_DEG_LAT;
   const cosLat = Math.cos((lat * Math.PI) / 180);
@@ -40,10 +57,11 @@ export interface MapPickerOptions {
   initialBounds?: RegionBounds;
   initialName?: string;
   initialMaxLod?: number;
+  initialSizeKm?: number;
 }
 
 /**
- * Modal OSM map picker for a fixed 50×50 km import region.
+ * Modal OSM map picker for a square import region.
  * Pan/zoom to place the yellow selection square; confirm to apply.
  */
 export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPickerResult | null> {
@@ -55,7 +73,7 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
         <header class="map-picker-header">
           <div>
             <h2 id="map-picker-title">Choose import area</h2>
-            <p class="map-picker-subtitle">Pan the map to place a fixed ${REGION_SIZE_KM}×${REGION_SIZE_KM} km region</p>
+            <p class="map-picker-subtitle map-picker-subtitle-size">Pan the map to place the import region</p>
           </div>
           <button type="button" class="map-picker-close" aria-label="Close">&times;</button>
         </header>
@@ -63,6 +81,17 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
           <label class="map-picker-field">
             <span>Name</span>
             <input type="text" class="map-picker-name" maxlength="80" />
+          </label>
+          <label class="map-picker-field">
+            <span>Size (km)</span>
+            <input type="number" class="map-picker-size" min="${MIN_REGION_SIZE_KM}" max="${MAX_REGION_SIZE_KM}" step="5" list="map-picker-size-presets" />
+            <datalist id="map-picker-size-presets">
+              <option value="25"></option>
+              <option value="50"></option>
+              <option value="75"></option>
+              <option value="100"></option>
+              <option value="150"></option>
+            </datalist>
           </label>
           <label class="map-picker-field">
             <span>Max LOD</span>
@@ -77,7 +106,7 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
         <div class="map-picker-map"></div>
         <div class="map-picker-meta">
           <span class="map-picker-info"></span>
-          <span class="map-picker-hint">Yellow box = ${REGION_SIZE_KM}×${REGION_SIZE_KM} km import area</span>
+          <span class="map-picker-hint map-picker-hint-size">Yellow box = import area</span>
         </div>
         <footer class="map-picker-footer">
           <button type="button" class="map-picker-cancel">Cancel</button>
@@ -91,9 +120,12 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
 
     const mapEl = overlay.querySelector('.map-picker-map') as HTMLElement;
     const nameInput = overlay.querySelector('.map-picker-name') as HTMLInputElement;
+    const sizeInput = overlay.querySelector('.map-picker-size') as HTMLInputElement;
     const lodInput = overlay.querySelector('.map-picker-lod') as HTMLInputElement;
     const searchInput = overlay.querySelector('.map-picker-search') as HTMLInputElement;
     const infoEl = overlay.querySelector('.map-picker-info') as HTMLElement;
+    const subtitleEl = overlay.querySelector('.map-picker-subtitle-size') as HTMLElement;
+    const hintEl = overlay.querySelector('.map-picker-hint-size') as HTMLElement;
     const closeBtn = overlay.querySelector('.map-picker-close') as HTMLButtonElement;
     const cancelBtn = overlay.querySelector('.map-picker-cancel') as HTMLButtonElement;
     const applyBtn = overlay.querySelector('.map-picker-apply') as HTMLButtonElement;
@@ -103,11 +135,23 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
     const seed = options.initialBounds ?? boundsFromCenterKm(36.3, -112.0);
     const center = regionCenter(seed);
     nameInput.value = options.initialName?.trim() || 'Custom Region';
+    sizeInput.value = String(
+      options.initialSizeKm ?? (options.initialBounds ? estimateSizeKmFromBounds(seed) : DEFAULT_REGION_SIZE_KM),
+    );
     const seedEst = estimateImport(seed, options.initialMaxLod);
     lodInput.value = String(options.initialMaxLod ?? seedEst.recommendedLod);
 
     function selectedMaxLod(): number {
       return clampImportLod(Number(lodInput.value) || seedEst.recommendedLod);
+    }
+
+    function selectedSizeKm(): number {
+      return clampRegionSizeKm(Number(sizeInput.value) || DEFAULT_REGION_SIZE_KM);
+    }
+
+    function updateSizeLabels(sizeKm: number): void {
+      subtitleEl.textContent = `Pan the map to place a ${sizeKm}×${sizeKm} km region (max ${MAX_REGION_SIZE_KM} km)`;
+      hintEl.textContent = `Yellow box = ${sizeKm}×${sizeKm} km import area`;
     }
 
     const map = L.map(mapEl, {
@@ -132,16 +176,22 @@ export function openMapPicker(options: MapPickerOptions = {}): Promise<MapPicker
 
     function syncFromMapCenter(): void {
       const c = map.getCenter();
-      currentBounds = boundsFromCenterKm(c.lat, c.lng);
+      const sizeKm = selectedSizeKm();
+      sizeInput.value = String(sizeKm);
+      currentBounds = boundsFromCenterKm(c.lat, c.lng, sizeKm);
       rect.setBounds(boundsToLatLngs(currentBounds));
+      updateSizeLabels(sizeKm);
       const est = estimateImport(currentBounds, selectedMaxLod());
       const rec =
         est.maxLod === est.recommendedLod ? '' : ` · recommended ${est.recommendedLod}`;
-      infoEl.textContent = `${formatRegionLocation(currentBounds)} · ${REGION_SIZE_KM}×${REGION_SIZE_KM} km · ~${est.tileCount} tiles (LOD ${est.maxLod}${rec})`;
+      const spanWarn = est.span > 2 ? ' · region > 2° — shrink size' : '';
+      infoEl.textContent = `${formatRegionLocation(currentBounds)} · ${sizeKm}×${sizeKm} km · ~${est.tileCount} tiles (LOD ${est.maxLod}${rec})${spanWarn}`;
     }
 
     map.on('move', syncFromMapCenter);
     lodInput.addEventListener('input', syncFromMapCenter);
+    sizeInput.addEventListener('input', syncFromMapCenter);
+    sizeInput.addEventListener('change', syncFromMapCenter);
     // Leaflet needs a layout pass after the dialog is in the DOM.
     requestAnimationFrame(() => {
       map.invalidateSize();

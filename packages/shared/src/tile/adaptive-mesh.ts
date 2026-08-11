@@ -28,6 +28,12 @@ export function meshGridSizeForHeights(
   return MESH_GRID_SIZE;
 }
 
+function chunkHasCoastlines(chunk?: DecodedChunk): boolean {
+  const coasts = chunk?.coastPolylines;
+  if (!coasts?.length) return false;
+  return coasts.some((c) => c.kind === 'coastline' && c.points.length >= 4);
+}
+
 /** Pick render grid from the heights actually displayed on a patch. */
 export function meshGridSizeForDisplay(
   heights: Float32Array,
@@ -40,6 +46,8 @@ export function meshGridSizeForDisplay(
   },
 ): number {
   const gridSize = opts?.gridSize ?? PATCH_SIZE;
+  // Coastline snap needs a dense lattice — don't collapse coastal tiles to a quad.
+  if (chunkHasCoastlines(opts?.chunk)) return MESH_GRID_SIZE;
   if (opts?.underFlatAncestor) return FLAT_MESH_GRID_SIZE;
   if (opts?.chunk && heights === opts.chunk.heights && isChunkMarkedFlat(opts.chunk)) {
     return FLAT_MESH_GRID_SIZE;

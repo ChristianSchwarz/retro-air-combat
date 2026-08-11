@@ -13,7 +13,7 @@ import {
   uploadFile,
   waitForImport,
 } from './import.js';
-import { openMapPicker } from './map-picker.js';
+import { openMapPicker, estimateSizeKmFromBounds } from './map-picker.js';
 import { openImportFeedback } from './import-feedback.js';
 
 const DEFAULT_PRESET = 'grand-canyon';
@@ -331,8 +331,9 @@ async function openRegionMapPicker(): Promise<void> {
   regionListCtrl.updateDisplay();
   regionFolder.controllers.forEach((c) => c.updateDisplay());
   updatePreview();
+  const sizeKm = estimateSizeKmFromBounds(result.bounds);
   setStatus(
-    `Map area set: ${formatRegionHint(result.name, result.bounds)} (50×50 km, LOD ${result.maxLod})`,
+    `Map area set: ${formatRegionHint(result.name, result.bounds)} (${sizeKm}×${sizeKm} km, LOD ${result.maxLod})`,
   );
 
   if (result.importNow) {

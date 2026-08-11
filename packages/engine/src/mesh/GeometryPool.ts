@@ -10,6 +10,8 @@ import {
   findAdjacentLeafAlongEdge,
   meshGridSizeForDisplay,
   buildCoastQuery,
+  flattenSeaAndCoastHeights,
+  isOceanAtUvIndexed,
   isWaterAtUvIndexed,
   prepareCoastlinesForMesh,
   remapCoastPolylines,
@@ -36,6 +38,8 @@ import { COASTLINE_COLOR, elevationBandColor } from '../shaders/elevation-palett
 export interface PatchMesh {
   mesh: THREE.Mesh;
   geometry: THREE.BufferGeometry;
+  /** Red OSM coastline edge overlay (not face fill). */
+  coastLines: THREE.LineSegments | null;
   key: TileKey | null;
   slot: number;
   gridSize: number;
@@ -57,7 +61,14 @@ export class GeometryPool {
       const mesh = new THREE.Mesh(geometry, material);
       mesh.frustumCulled = true;
       mesh.visible = false;
-      this.pool.push({ mesh, geometry, key: null, slot: i, gridSize: MESH_GRID_SIZE });
+      this.pool.push({
+        mesh,
+        geometry,
+        coastLines: null,
+        key: null,
+        slot: i,
+        gridSize: MESH_GRID_SIZE,
+      });
     }
   }
 
@@ -67,6 +78,7 @@ export class GeometryPool {
       slot = this.pool.find((p) => p.key !== null);
     }
     if (!slot) return null;
+    clearCoastLines(slot);
     slot.key = key;
     slot.mesh.visible = true;
     return slot;
@@ -75,6 +87,7 @@ export class GeometryPool {
   release(slot: number): void {
     const patch = this.pool[slot];
     if (!patch) return;
+    clearCoastLines(patch);
     patch.key = null;
     patch.mesh.visible = false;
   }
@@ -199,7 +212,10 @@ export class GeometryPool {
           waterMask: Uint8Array | null;
         }
       | undefined;
+    // GPU displaces from heightMap — flatten sea/coast DEM so shores aren't bumpy.
+    let meshHeights = heights;
     if (coasts.length > 0) {
+      meshHeights = flattenSeaAndCoastHeights(heights, PATCH_SIZE, coasts);
       const snap = snapGridUvsToCoasts(gridSize, coasts);
       applySnappedUvsToBaseDir(gridBaseDir, snap.uvs, gridSize, key, bounds);
       coastOpt = {
@@ -215,16 +231,28 @@ export class GeometryPool {
       patch.geometry,
       gridBaseDir,
       gridSkirt,
-      heights,
+      meshHeights,
       gridSize,
       PATCH_SIZE,
       this.planetRadius,
       heightScale,
       coastOpt,
     );
+    if (coastOpt) {
+      syncCoastLineOverlayFromMesh(
+        patch,
+        coastOpt.gridUvs,
+        coastOpt.snapped,
+        gridSize,
+        key,
+        this.planetRadius,
+      );
+    } else {
+      clearCoastLines(patch);
+    }
 
     if (isTerrainMaterial(material)) {
-      uploadHeightTexture(material, heights, PATCH_SIZE);
+      uploadHeightTexture(material, meshHeights, PATCH_SIZE);
       material.uniforms.planetRadius.value = this.planetRadius;
       material.uniforms.heightScale.value = heightScale;
       material.uniforms.skirtDepth.value = useSkirt ? this.skirtDepth : 0;
@@ -233,7 +261,7 @@ export class GeometryPool {
     setPatchBoundingSphere(
       patch.geometry,
       gridBaseDir,
-      heights,
+      meshHeights,
       gridSize,
       PATCH_SIZE,
       this.planetRadius,
@@ -246,6 +274,7 @@ export class GeometryPool {
 
   dispose(): void {
     for (const patch of this.pool) {
+      clearCoastLines(patch);
       patch.geometry.dispose();
       const mat = patch.mesh.material;
       const single = Array.isArray(mat) ? mat[0] : mat;
@@ -274,6 +303,73 @@ function resolveCoastPolylines(
   return prepareCoastlinesForMesh(remapped);
 }
 
+function clearCoastLines(patch: PatchMesh): void {
+  if (!patch.coastLines) return;
+  patch.mesh.remove(patch.coastLines);
+  patch.coastLines.geometry.dispose();
+  (patch.coastLines.material as THREE.Material).dispose();
+  patch.coastLines = null;
+}
+
+/**
+ * Red coastline edges = lattice edges whose both endpoints snapped onto the
+ * coast vectors, so the overlay is exactly the connected terrain mesh shore.
+ */
+function syncCoastLineOverlayFromMesh(
+  patch: PatchMesh,
+  gridUvs: Float32Array,
+  snapped: Uint8Array,
+  gridSize: number,
+  key: TileKey,
+  planetRadiusKm: number,
+): void {
+  clearCoastLines(patch);
+  const bounds = tileBounds(key);
+  const du = bounds.uMax - bounds.uMin;
+  const dv = bounds.vMax - bounds.vMin;
+  // Slight lift (~2 m) to reduce z-fight with the flat sea mesh.
+  const r = planetRadiusKm + 0.002;
+  const positions: number[] = [];
+
+  const pushEdge = (i0: number, i1: number): void => {
+    if (!snapped[i0] || !snapped[i1]) return;
+    const u0 = gridUvs[i0 * 2];
+    const v0 = gridUvs[i0 * 2 + 1];
+    const u1 = gridUvs[i1 * 2];
+    const v1 = gridUvs[i1 * 2 + 1];
+    const d0 = faceUvToDirection(key.face, bounds.uMin + u0 * du, bounds.vMin + v0 * dv);
+    const d1 = faceUvToDirection(key.face, bounds.uMin + u1 * du, bounds.vMin + v1 * dv);
+    positions.push(d0.x * r, d0.y * r, d0.z * r, d1.x * r, d1.y * r, d1.z * r);
+  };
+
+  for (let iy = 0; iy < gridSize; iy++) {
+    for (let ix = 0; ix < gridSize - 1; ix++) {
+      const i0 = iy * gridSize + ix;
+      pushEdge(i0, i0 + 1);
+    }
+  }
+  for (let iy = 0; iy < gridSize - 1; iy++) {
+    for (let ix = 0; ix < gridSize; ix++) {
+      const i0 = iy * gridSize + ix;
+      pushEdge(i0, i0 + gridSize);
+    }
+  }
+  if (positions.length < 6) return;
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  const material = new THREE.LineBasicMaterial({
+    color: COASTLINE_COLOR,
+    depthTest: true,
+    depthWrite: false,
+  });
+  const lines = new THREE.LineSegments(geometry, material);
+  lines.frustumCulled = false;
+  lines.renderOrder = key.lod + 1;
+  patch.mesh.add(lines);
+  patch.coastLines = lines;
+}
+
 function ensurePatchGeometry(patch: PatchMesh, gridSize: number, vertCount?: number): void {
   const cells = Math.max(1, gridSize - 1);
   const needed = vertCount ?? cells * cells * 6;
@@ -300,7 +396,7 @@ function createPatchGeometry(gridSize: number, vertCount?: number): THREE.Buffer
   return geometry;
 }
 
-/** Rewrite interior baseDir from coast-snapped tile UVs (border verts stay stitch-safe). */
+/** Rewrite baseDir from coast-snapped tile UVs so the mesh meets the vectors. */
 function applySnappedUvsToBaseDir(
   gridBaseDir: Float32Array,
   gridUvs: Float32Array,
@@ -308,11 +404,10 @@ function applySnappedUvsToBaseDir(
   key: TileKey,
   bounds: ReturnType<typeof tileBounds>,
 ): void {
-  const gLast = Math.max(1, gridSize - 1);
   const du = bounds.uMax - bounds.uMin;
   const dv = bounds.vMax - bounds.vMin;
-  for (let iy = 1; iy < gLast; iy++) {
-    for (let ix = 1; ix < gLast; ix++) {
+  for (let iy = 0; iy < gridSize; iy++) {
+    for (let ix = 0; ix < gridSize; ix++) {
       const idx = iy * gridSize + ix;
       const u = gridUvs[idx * 2];
       const v = gridUvs[idx * 2 + 1];
@@ -370,7 +465,10 @@ function fillFlatShadedGeometry(
   };
 
   const heightAt = (ix: number, iy: number): number => {
+    // Ocean / snapped coastline at sea level; inland water keeps DEM height.
+    if (snapped && snapped[iy * gridSize + ix]) return 0;
     const { u, v } = uvAt(ix, iy);
+    if (coastIndex && isOceanAtUvIndexed(u, v, coastIndex)) return 0;
     if (gridUvs) {
       return sampleHeightBilinear(heights, heightSize, u * hLast, v * hLast) * heightScale;
     }
@@ -415,27 +513,21 @@ function fillFlatShadedGeometry(
 
     let faceH = (heightAt(ax, ay) + heightAt(bx, by) + heightAt(cx, cy)) / 3;
     let albedo = elevationBandColor(faceH);
-    if (coastOpt && coastIndex && snapped) {
-      const aIdx = ay * gridSize + ax;
-      const bIdx = by * gridSize + bx;
-      const cIdx = cy * gridSize + cx;
-      if (snapped[aIdx] | snapped[bIdx] | snapped[cIdx]) {
-        albedo = COASTLINE_COLOR.clone();
-      } else {
-        const au = uvAt(ax, ay);
-        const bu = uvAt(bx, by);
-        const cu = uvAt(cx, cy);
-        if (
-          isWaterAtUvIndexed(
-            (au.u + bu.u + cu.u) / 3,
-            (au.v + bu.v + cu.v) / 3,
-            coastIndex,
-            waterMask,
-            OSM_MASK_SIZE,
-          )
-        ) {
-          albedo = elevationBandColor(0);
-        }
+    if (coastOpt && coastIndex) {
+      const au = uvAt(ax, ay);
+      const bu = uvAt(bx, by);
+      const cu = uvAt(cx, cy);
+      if (
+        isWaterAtUvIndexed(
+          (au.u + bu.u + cu.u) / 3,
+          (au.v + bu.v + cu.v) / 3,
+          coastIndex,
+          waterMask,
+          OSM_MASK_SIZE,
+        )
+      ) {
+        // Ocean / inland water fill — coastline itself is a separate red line overlay.
+        albedo = elevationBandColor(0);
       }
     }
     const lit = shadeWithSun(albedo, tmpN);
